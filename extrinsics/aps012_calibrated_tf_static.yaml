@@ -11,10 +11,11 @@
 #   - sensor_kit_base_link -> rslidar_airy_front (anchor), front_camera_link, imu_link
 #   - front_camera_link -> front_camera_optical_frame
 #   - map -> viewer
+# Body-contour lateral centering applied 2026-12-27: Δy=-4.5 mm (base_link->sensor_kit_base_link.y=0.011700 -> 0.007200)
 base_link:
   sensor_kit_base_link:
     x: -0.1714241449502754
-    y: 0.011700491542976017
+    y: 0.007200492
     z: 1.7907762752613408
     roll: 0.006920705583732815
     pitch: 0.004830935711012119
