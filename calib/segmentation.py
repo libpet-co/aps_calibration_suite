@@ -19,6 +19,10 @@ from .calibrate_four_lidars_joint import (
     write_output,
 )
 from .check_lidar_extrinsics import fingerprint, load_cache
+from .rig_profile import get_active_profile
+
+RIG = get_active_profile()
+REFERENCE = RIG.reference_sensor
 
 
 NS_PER_S = 1_000_000_000
@@ -26,13 +30,13 @@ STATIC_SYNC_NS = 60_000_000
 
 
 _WHEEL_CACHE_NAME = "wheel_signal_cache.npz"
-_WHEEL_CACHE_VERSION = 1
+_WHEEL_CACHE_VERSION = 2
 
 
 def cached_wheel_samples(store, read_samples):
     # Cache the parsed signal independently of the current LiDAR track overlap.
     source = fingerprint(store.bag)
-    key = json.dumps([_WHEEL_CACHE_VERSION, source])
+    key = json.dumps([_WHEEL_CACHE_VERSION, source, RIG.identity()])
     try:
         with (store.root / _WHEEL_CACHE_NAME).open("rb") as stream:
             cached = load_cache(stream, key)
@@ -70,6 +74,8 @@ def _wheel_still(times, wheel_times_ns, wheel_speeds, threshold, max_gap_s):
     speeds = np.asarray(wheel_speeds, dtype=float)
     if wheel_times.ndim != 1 or speeds.shape != wheel_times.shape:
         raise ValueError("wheel timestamps and speeds must be matching 1-D arrays")
+    if not np.isfinite(speeds).all():
+        raise ValueError("VelocityReport speeds must be finite")
     if np.any(np.diff(wheel_times) <= 0):
         raise ValueError("wheel timestamps must be strictly increasing")
     if not len(wheel_times):
@@ -88,10 +94,10 @@ def _wheel_still(times, wheel_times_ns, wheel_speeds, threshold, max_gap_s):
 
 def _static_segments(times, velocities, origin, finish, *, wheel_still,
                      ground_match_ns, max_gap_ns, omega_limit, speed_limit, min_run_ns, sample_ns):
-    top = times["top"]
-    indices = {s: nearest_indices(times[s], top) for s in SENSORS}
+    reference = times[REFERENCE]
+    indices = {s: nearest_indices(times[s], reference) for s in SENSORS}
     stamps = np.column_stack([times[s][indices[s]] for s in SENSORS])
-    use = (top >= origin) & (top <= finish) & (np.ptp(stamps, axis=1) <= ground_match_ns)
+    use = (reference >= origin) & (reference <= finish) & (np.ptp(stamps, axis=1) <= ground_match_ns)
     for sensor in SENSORS:
         still = np.zeros(len(times[sensor]), dtype=bool)
         for index, (omega, speed) in velocities[sensor].items():
@@ -101,17 +107,17 @@ def _static_segments(times, velocities, origin, finish, *, wheel_still,
         use &= wheel_still
 
     rows = np.flatnonzero(use)
-    breaks = np.flatnonzero((np.diff(rows) != 1) | (np.diff(top[rows]) > max_gap_ns)) + 1
+    breaks = np.flatnonzero((np.diff(rows) != 1) | (np.diff(reference[rows]) > max_gap_ns)) + 1
     segments = []
     for run in np.split(rows, breaks):
-        if not len(run) or top[run[-1]] - top[run[0]] < min_run_ns:
+        if not len(run) or reference[run[-1]] - reference[run[0]] < min_run_ns:
             continue
         # Enclose the synchronized scans from all four sensors at both ends.
         start = max(origin, int(stamps[run[0]].min()))
         end = min(finish, int(stamps[run[-1]].max()))
         inner = run[1:-1]
         inner = inner[(stamps[inner].min(axis=1) >= start) & (stamps[inner].max(axis=1) <= end)]
-        _, first = np.unique((top[inner] - top[inner[:1]]) // sample_ns, return_index=True)
+        _, first = np.unique((reference[inner] - reference[inner[:1]]) // sample_ns, return_index=True)
         segment = _interval(start, end, origin)
         segment["id"] = len(segments) + 1
         segment["all_indices"] = {
@@ -128,16 +134,21 @@ def detect_segments(tracks, velocities, *, wheel_times_ns=None, wheel_speeds=Non
                     ground_match_ns=STATIC_SYNC_NS, max_gap_ns=MAX_GAP_NS,
                     static_omega_rad_s=STATIC_OMEGA_RAD_S, static_speed_m_s=STATIC_SPEED_M_S,
                     static_min_run_s=STATIC_MIN_RUN_NS / NS_PER_S,
-                    static_sample_s=STATIC_SAMPLE_NS / NS_PER_S):
+                    static_sample_s=STATIC_SAMPLE_NS / NS_PER_S, strict_feedback=None):
     """Segment the common four-track span into closed integer-nanosecond intervals.
 
     Tracks contain sorted scan timestamps and velocities map scan indices to
     (angular velocity, linear velocity), as returned by scan_velocities().
-    Optional wheel speeds are interpolated at the top LiDAR timestamps. Coverage
+    Optional wheel speeds are interpolated at the rig reference timestamps. Coverage
     is required and wheel_max_gap_s can limit interpolation across missing samples.
     """
     if (wheel_times_ns is None) != (wheel_speeds is None):
         raise ValueError("wheel timestamps and speeds must be supplied together")
+    if strict_feedback is None:
+        strict_feedback = RIG.family != "aps1"
+    feedback_present = wheel_times_ns is not None and len(wheel_times_ns) > 0
+    if strict_feedback and not feedback_present:
+        raise ValueError("APS2 stationary segmentation requires real covered VelocityReport feedback")
     margin = _to_ns(boundary_margin_s)
     min_run = _to_ns(static_min_run_s)
     sample = _to_ns(static_sample_s)
@@ -146,7 +157,10 @@ def detect_segments(tracks, velocities, *, wheel_times_ns=None, wheel_speeds=Non
 
     times = {s: np.asarray(tracks[s]["times_ns"], dtype=np.int64) for s in SENSORS}
     result = dict(origin_ns=None, finish_ns=None, duration_total_s=0.0,
-                  start_static=None, target_static=[], end_static=None, dynamic=[])
+                  start_static=None, target_static=[], end_static=None, dynamic=[],
+                  strict_feedback=bool(strict_feedback),
+                  feedback_status="velocity_report" if feedback_present else "lidar_only_candidate",
+                  candidate_only=not feedback_present)
     if any(not len(t) for t in times.values()):
         return result
     origin = max(int(t[0]) for t in times.values())
@@ -157,7 +171,7 @@ def detect_segments(tracks, velocities, *, wheel_times_ns=None, wheel_speeds=Non
 
     wheel_still = None
     if wheel_times_ns is not None:
-        wheel_still = _wheel_still(times["top"], wheel_times_ns, wheel_speeds,
+        wheel_still = _wheel_still(times[REFERENCE], wheel_times_ns, wheel_speeds,
                                    wheel_static_speed_m_s, wheel_max_gap_s)
     segments = _static_segments(times, velocities, origin, finish, wheel_still=wheel_still,
                                 ground_match_ns=ground_match_ns, max_gap_ns=max_gap_ns,

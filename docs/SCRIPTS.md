@@ -1,5 +1,7 @@
 <h1 align="center">脚本与命令行手册</h1>
 
+> **APS2 四 Airy 使用显式 `--rig-profile`。** 本页原有 top/APS1 命令保持兼容；APS2 的测量输入、rear frame、raw-only 包和候选输出规则请先看 [APS2 指南](APS2_FOUR_AIRY.md)。
+
 <p align="center"><a href="../README.md">项目首页</a> &nbsp; · &nbsp; <strong>脚本手册</strong> &nbsp; · &nbsp; <a href="../docs/METRICS_AND_GATES.md">质量门禁</a> &nbsp; · &nbsp; <a href="../scripts/rviz/README.md">RViz2 验收</a> &nbsp; · &nbsp; <a href="../CHANGELOG.md">更新日志</a></p>
 
 从仓库根目录执行。首次使用请先完成[环境安装](../README.md#setup)。
@@ -373,3 +375,6 @@ python3 scripts/rviz/offline_ab_rviz.py \
 - 确认车端运行正常且 `/sensing/lidar/{top,front,left,right}/pointcloud_raw_ex` 有数据输出。
 
 </details>
+# APS2 profile 入口
+
+未指定 profile 的现有示例保持 APS1。APS2 四颗 Airy 使用 `--rig-profile aps2` 或实测 YAML 绝对路径，读取 front/left/right/rear，禁止 top 别名和 APS1模板初始化。先运行 `python scripts/check_rig_profile.py --rig-profile aps2` 查看缺失测量（随库空模板退出 2）。GUI/CLI、V05 和离线 RViz 的完整输入与候选输出限制见 [APS2 操作指南](APS2_FOUR_AIRY.md)。profile 选定后需重启应用才能更改。

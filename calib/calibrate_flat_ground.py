@@ -3,16 +3,14 @@ import math
 
 import numpy as np
 from scipy.spatial.transform import Rotation
+from .rig_profile import get_active_profile
 
-SENSORS = ("left", "right", "front", "top")
-FRAMES = {
-    "left": "rslidar_airy_left",
-    "right": "rslidar_airy_right",
-    "front": "rslidar_airy_front",
-    "top": "rslidar",
-}
-TOPICS = {f"/sensing/lidar/{s}/pointcloud_raw_ex": s for s in SENSORS}
-VEL_TOPIC = "/vehicle/status/velocity_status"
+_RIG = get_active_profile()
+# Preserve the legacy cache array order for APS1. APS2 uses its true labels.
+SENSORS = (("left", "right", "front", "top") if "top" in _RIG.sensors else tuple(_RIG.sensors))
+FRAMES = dict(_RIG.frames)
+TOPICS = dict(_RIG.topics)
+VEL_TOPIC = _RIG.velocity_topic
 
 
 def pose_to_mat(pose: dict) -> np.ndarray:

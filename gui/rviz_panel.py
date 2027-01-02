@@ -6,13 +6,13 @@ from tkinter import filedialog, ttk
 
 from .rviz_launcher import RvizLauncher
 from .rviz_topmost import RailTopmost, X11Topmost, is_wslg
-from .state import build_rviz_context
+from .state import build_rviz_context, reference_text, PROFILE
 
 
 class RvizPanel(tk.Toplevel):
     def __init__(self, parent):
         super().__init__(parent)
-        title = "RViz 点云对比 · 离线"
+        title = f"RViz 点云对比 · 离线 · {PROFILE.name}"
         self._rail = self._x11 = self._key_timer = None
         self._wslg = self.tk.call("tk", "windowingsystem") == "x11" and is_wslg()
         if self._wslg:
@@ -106,16 +106,18 @@ class RvizPanel(tk.Toplevel):
                 ("1", "原厂 OLD", "#ffb562", lambda: self.launcher.send("mode", mode="old")),
                 ("2", "标定 NEW", "#64dedc", lambda: self.launcher.send("mode", mode="new")),
                 ("a", "2s 自动闪烁", "#e0e6ef", lambda: self.launcher.send("blink", enabled=not self.blink))):
-            btn = tk.Button(line, text=label, command=cmd, background=color, foreground="#172737",
+            btn = tk.Button(line, text=reference_text(label), command=cmd, background=color, foreground="#172737",
                             font="TkHeadingFont", pady=8, width=13)
             btn.pack(side="left", fill="x", expand=True, padx=2)
             self.modes.append(btn)
             self.shortcuts[key] = btn
-        self.status = ttk.Label(row(), text="OLD 留空时使用录包或快照中的原厂外参", wraplength=500)
+        initial_note = ("OLD 留空时使用录包或快照中的原厂外参" if PROFILE.family == 'aps1' else
+                        'OLD 使用当前 rig 的实测初值；未知车体仅显示传感器 footprint，不裁车身')
+        self.status = ttk.Label(row(), text=initial_note, wraplength=500)
         self.status.pack(anchor="w")
         self.key_help = ttk.Label(
             row(), font="TkSmallCaptionFont",
-            text="快捷键  Space 播放/暂停 · ←/→ 退/进一秒 · , / . 退/进一帧 · 1 原厂 · 2 标定 · a/A 2s 自动闪烁")
+            text=reference_text("快捷键  Space 播放/暂停 · ←/→ 退/进一秒 · , / . 退/进一帧 · 1 原厂 · 2 标定 · a/A 2s 自动闪烁"))
         self.key_help.pack()
         self.bind("<KeyPress>", self._shortcut)
         self._syncing = False

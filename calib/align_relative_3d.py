@@ -1,4 +1,4 @@
-"""APS Stage 1 primitives adapted to frame-to-frame top LiDAR odometry."""
+"""Scanner-frame point, deskew and registration primitives shared by rig profiles."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
@@ -55,7 +55,7 @@ def integrate_motion(wheels: np.ndarray, times: np.ndarray) -> np.ndarray:
 
 
 def deskew_points(points, offsets, omega, velocity):
-    """Bring a top scan to its midpoint using angular and linear velocity in the scanner frame."""
+    """Bring a scan to its midpoint using angular and linear scanner-frame velocity."""
     dt = offsets - 0.05
     # Rodrigues formula with a single rotation axis per scan.
     rate = np.linalg.norm(omega)
@@ -85,13 +85,13 @@ def ordered_blocks(func, points, workers, pool):
 
 
 def extract_planar_patches(p, workers=1, *, pool=None):
-    # The 16-channel top scanner has sparse vertical sampling.
+    # Keep the established sparse-scan support and planarity thresholds for both rigs.
     cells = np.floor(p / 0.14).astype(np.int64)
     ids = (cells[:, 0] * 1024 + cells[:, 1]) * 1024 + cells[:, 2]
     _, inverse, counts = np.unique(ids, return_inverse=True, return_counts=True)
     p = np.column_stack([np.bincount(inverse, weights=c) / counts for c in p.T])
     if len(p) < 150:
-        raise ValueError("顶雷达有效体素不足")
+        raise ValueError("雷达有效体素不足")
     tree = cKDTree(p)
     covariance = covariance_function()
 
@@ -121,14 +121,14 @@ def register(previous, current, initial, *, workers=1, pool=None):
         angular = np.abs(np.einsum("ij,ij->i", source_normals @ pose[:3, :3].T, normal))
         keep = (dist < 0.35) & (angular > 0.91)
         if keep.sum() < 100:
-            raise ValueError("顶雷达有效点面对应不足")
+            raise ValueError("雷达有效点面对应不足")
         p, n = pts[keep], normal[keep]
         residual = np.einsum("ij,ij->i", p - reference[idx[keep]], n)
         jac = np.column_stack((np.cross(p, n), n))
         weight = 1.0 / (1.0 + (residual / (0.055 if iteration == 0 else 0.025)) ** 2)
         dx, _, rank, singular = np.linalg.lstsq(jac * weight[:, None], -residual * weight, rcond=None)
         if rank < 6 or singular[-1] < singular[0] * 1e-4:
-            raise ValueError("顶雷达配准约束退化")
+            raise ValueError("雷达配准约束退化")
         update = np.eye(4)
         update[:3, :3] = Rotation.from_rotvec(dx[:3]).as_matrix()
         update[:3, 3] = dx[3:]

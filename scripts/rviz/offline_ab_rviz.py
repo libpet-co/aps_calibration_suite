@@ -48,13 +48,17 @@ from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
 
 from calib.calibrate_flat_ground import FRAMES, TOPICS
+from calib.rig_profile import get_active_profile
+from scripts.rviz.rig_view import body_bounds, measured_profile_edges, sensor_frame
 from v05.lidar_cube_core import read_xyz, stamp_ns
 from scripts.rviz.vehicle_bbox_publisher import (
     VOXEL_SIZE_M, build_right_markers, right_raw_points, voxel_downsample_xyz,
 )
 
 
-SENSORS = ("top", "front", "left", "right")
+PROFILE = get_active_profile()
+SENSORS = tuple(PROFILE.sensors)
+FRAMES, TOPICS = dict(PROFILE.frames), dict(PROFILE.topics)
 BASE_FRAME = "base_link"
 
 
@@ -160,6 +164,13 @@ def iter_bag_messages(bag_path: Path, topics: tuple[str, ...]):
 
 
 def load_tf_tree_from_bag(bag_dir: Path) -> dict[tuple[str, str], np.ndarray]:
+    if PROFILE.family != 'aps1':
+        edges = measured_profile_edges()
+        expected = {('sensor_kit_base_link', PROFILE.frames[s]) for s in SENSORS}
+        expected.add(('base_link', 'sensor_kit_base_link'))
+        if not expected.issubset(edges):
+            raise ValueError('APS2 RViz 缺少实测 initial_mounts/base_to_kit；不能补单位 TF 或借 APS1 bag TF。')
+        return edges
     """Extract all static TF edges from /tf_static in a ROS 2 MCAP/DB3 bag."""
     edges: dict[tuple[str, str], np.ndarray] = {}
     for _topic, raw in iter_bag_messages(bag_dir, ("/tf_static",)):
@@ -349,6 +360,7 @@ class BagTimeline:
                 if interrupted and interrupted():
                     return None
                 msg = deserialize_message(raw, PointCloud2)
+                sensor_frame(sensor, msg.header.frame_id)
                 xyz = read_xyz(msg)  # already removes non-finite points
                 if xyz.size:
                     clouds[sensor] = xyz.astype(np.float32, copy=False)
@@ -383,6 +395,7 @@ def load_clouds_from_bag(
         if sensor is None:
             continue
         msg = deserialize_message(raw, PointCloud2)
+        sensor_frame(sensor, msg.header.frame_id)
         msg_ns = stamp_ns(msg.header.stamp)
         if t0_ns is None:
             t0_ns = msg_ns
@@ -630,9 +643,16 @@ class OfflineABNode(Node):
         bmin = tuple(float(v) for v in arr.min(axis=0))
         bmax = tuple(float(v) for v in arr.max(axis=0))
 
-        # Crop box slightly around sensor footprint to mimic self_cropped
-        cmin = np.array([bmin[0] - 0.15, bmin[1] - 0.10, -0.50], dtype=np.float32)
-        cmax = np.array([bmax[0] + 0.10, bmax[1] + 0.10, bmax[2] + 0.20], dtype=np.float32)
+        # A sensor footprint is not a measured body. Unknown APS2 geometry must not crop data.
+        measured = body_bounds()
+        if measured is not None:
+            bmin, bmax = measured
+            cmin, cmax = np.asarray(bmin), np.asarray(bmax)
+        elif PROFILE.family == 'aps1':
+            cmin = np.array([bmin[0] - 0.15, bmin[1] - 0.10, -0.50], dtype=np.float32)
+            cmax = np.array([bmax[0] + 0.10, bmax[1] + 0.10, bmax[2] + 0.20], dtype=np.float32)
+        else:
+            cmin = cmax = None
 
         fused_chunks = []
         right_raw_pts = np.empty((0, 3), dtype=np.float32)
@@ -653,7 +673,7 @@ class OfflineABNode(Node):
             # Only the fused display cuts near/far returns. Keep raw inputs intact.
             dist2 = np.einsum("ij,ij->i", pts, pts)
             world = offsets[(dist2 > 0.04) & (dist2 <= 40.0 ** 2)] + tr
-            in_self = (
+            in_self = np.zeros(len(world), dtype=bool) if cmin is None else (
                 (world[:, 0] >= cmin[0]) & (world[:, 0] <= cmax[0])
                 & (world[:, 1] >= cmin[1]) & (world[:, 1] <= cmax[1])
                 & (world[:, 2] >= cmin[2]) & (world[:, 2] <= cmax[2])
@@ -764,10 +784,13 @@ class OfflineABNode(Node):
         edge_col = (1.0, 0.70, 0.20) if is_old else (0.30, 0.95, 1.0)
         time_suffix = f"  t={cur_t:.1f}s/{self.timeline.duration_s:.1f}s" if self.timeline is not None else ""
         mode_text = (
-            f"[OLD / Factory]{time_suffix}  {lx:.2f}x{ly:.2f}x{lz:.2f}m"
+            f"[OLD / {'Factory' if PROFILE.family == 'aps1' else 'Measured initial'}]{time_suffix}  {lx:.2f}x{ly:.2f}x{lz:.2f}m"
             if is_old
             else f"[NEW / Calibrated]{time_suffix}  {lx:.2f}x{ly:.2f}x{lz:.2f}m"
         )
+        mode_text += f"  rig={PROFILE.name}"
+        if PROFILE.family != 'aps1' and body_bounds() is None:
+            mode_text += '  SENSOR FOOTPRINT ONLY / BODY UNMEASURED'
 
         arr = MarkerArray()
         cube = Marker()
@@ -921,6 +944,7 @@ def save_static_snapshot(
             yaml.safe_dump(
                 {
                     "source": source_desc,
+                    "rig_profile": PROFILE.identity(),
                     "frame_ids": frame_ids,
                     "tf_edges": [
                         {"parent": p, "child": c, "matrix": m.tolist()}
@@ -942,7 +966,12 @@ def load_static_snapshot(
 ) -> tuple[dict[str, np.ndarray], dict[str, str], dict[tuple[str, str], np.ndarray], str]:
     with np.load(npz_path, allow_pickle=False) as data:
         meta = yaml.safe_load(str(data["meta_json"]))
+        rig = meta.get('rig_profile')
+        if rig != PROFILE.identity() and (rig is not None or PROFILE.family != 'aps1'):
+            raise ValueError('RViz snapshot rig 不匹配；APS1 快照不能作为 APS2 数据。')
         frame_ids = {s: str(meta["frame_ids"][s]) for s in SENSORS}
+        for sensor, frame in frame_ids.items():
+            sensor_frame(sensor, frame)
         old_edges: dict[tuple[str, str], np.ndarray] = {}
         for item in meta.get("tf_edges", []):
             old_edges[(str(item["parent"]), str(item["child"]))] = np.asarray(item["matrix"], dtype=np.float64)
@@ -1133,7 +1162,7 @@ def run(args, control, stack):
             print(f"[offline_ab] 正在读取录包静止片段: {args.bag} (t={args.time}s, frames={args.frames}) ...", flush=True)
             clouds, frame_ids, start_t = load_clouds_from_bag(args.bag, offset_s=args.time, num_frames=args.frames)
         bag_old_edges = {} if args.old_yaml else load_tf_tree_from_bag(args.bag)
-        old_default_label = f"{args.bag.name} (/tf_static)"
+        old_default_label = f"{args.bag.name} (/tf_static)" if PROFILE.family == 'aps1' else f'{PROFILE.name} 测量初值'
 
     if args.old_yaml:
         bag_old_edges = load_tf_tree_from_yaml(args.old_yaml)
@@ -1164,17 +1193,18 @@ def run(args, control, stack):
     print(diff, flush=True)
     if control:
         control.diff = diff
+    if control or PROFILE.family != 'aps1':
         for name, edges in (("OLD", old_edges), ("NEW", new_edges)):
             missing = set(frame_ids.values()) - resolve_from_base(edges).keys()
             if missing:
                 raise ValueError(f"{name} 缺少 base_link 到 {sorted(missing)} 的完整外参")
-    elif timeline is not None:
+    if not control and timeline is not None:
         print(
             "\n动态播放按键: [Space] 播放/暂停 | [←/→] 后退/前进 1s | [[/]] 后退/前进 5s | [,/ .] 逐帧 0.1s\n"
             "              [-/=] 减速/加速 | [1] 旧外参(橙框) | [2] 新外参(青框) | [r] 重头播 | [q] 退出\n",
             flush=True,
         )
-    else:
+    elif not control:
         print("\n按键控制: [1] 旧/原厂外参(橙框) | [2] 新/标定外参(青框) | [Space] 秒切 | [a] 2秒自动闪烁对比 | [q] 退出\n", flush=True)
 
     rclpy.init()

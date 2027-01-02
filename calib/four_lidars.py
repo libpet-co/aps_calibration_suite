@@ -15,6 +15,9 @@ from .calibrate_flat_ground import VEL_TOPIC
 from .calibrate_four_lidars_joint import DEFAULT_FLAT_GROUND_WEIGHT
 from .segmentation import STATIC_SYNC_NS
 from .sensor_health import sensor_health
+from .rig_profile import get_active_profile
+
+_RIG = get_active_profile()
 
 
 def _read_wheel_samples(bag, check):
@@ -48,8 +51,9 @@ def _wheel_signal(store, tracks, check):
 
 
 def _prepare(store, *, workers, rebuild_tracks, rebuild_patches, buffer_s, ground_match_ns,
-             timings, update, check, holdout_store=None):
-    update("four_lidars_tracks", "Loading four LiDAR tracks and factory transforms")
+             timings, update, check, holdout_store=None, strict_feedback=None):
+    update("four_lidars_tracks", "Loading four LiDAR tracks and " +
+           ("measured rig-profile initial mounts" if _RIG.family == "aps2" else "factory transforms"))
     start = perf_counter()
     stores = (store,) if holdout_store is None else (store, holdout_store)
     tracks, factory, sources = joint.load_tracks_batch(
@@ -60,7 +64,8 @@ def _prepare(store, *, workers, rebuild_tracks, rebuild_patches, buffer_s, groun
     start = perf_counter()
     velocities = {s: joint.scan_velocities(track) for s, track in tracks.items()}
     wheel = _wheel_signal(store, tracks, check)
-    segments = segmentation.detect_segments(tracks, velocities, ground_match_ns=ground_match_ns, **wheel)
+    segments = segmentation.detect_segments(tracks, velocities, ground_match_ns=ground_match_ns,
+                                            strict_feedback=strict_feedback, **wheel)
     segmentation.write_segments_json(store.root / "segments.json", segments)
     store.record("segments.json")
     flags = segmentation.apply_zero_leakage_flags(tracks, segments, buffer_s=buffer_s)
@@ -68,7 +73,7 @@ def _prepare(store, *, workers, rebuild_tracks, rebuild_patches, buffer_s, groun
     masked_tracks = {s: dict(track, flags=flags[s]) for s, track in tracks.items()}
     queries = joint.pick_queries(masked_tracks, flags, velocities)
     groups = segmentation.to_static_groups(segments)
-    groups = [group for group in groups if len(group["top"])]
+    groups = [group for group in groups if len(group[_RIG.reference_sensor])]
     timings["select_scans"] = perf_counter() - start
 
     update("four_lidars_patches", "Loading independently deskewed planar patches")
@@ -111,8 +116,8 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
                                 artifacts_name="lidar_calib_artifacts", workers=1,
                                 rebuild_tracks=False, rebuild_patches=False, buffer_s=0.0,
                                 ground_match_ns=STATIC_SYNC_NS, flat_ground_weight=DEFAULT_FLAT_GROUND_WEIGHT,
-                                progress_cb=None, cancel_check=None):
-    """Fit the training bag from factory TF and score a frozen solution on any holdout.
+                                progress_cb=None, cancel_check=None, strict_feedback=None):
+    """Fit from the selected rig's initial mounts and score a frozen holdout solution.
 
     The holdout's caches live beneath the training artifact directory. The
     holdout bag itself is opened read-only. Progress is a fraction in [0, 1].
@@ -125,6 +130,9 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
         raise ValueError("workers and ground_match_ns must be positive and buffer_s nonnegative")
     if not isfinite(flat_ground_weight) or flat_ground_weight < 0:
         raise ValueError("flat_ground_weight must be finite and nonnegative")
+    strict_feedback = _RIG.family == "aps2" if strict_feedback is None else strict_feedback
+    if not isinstance(strict_feedback, bool):
+        raise ValueError("strict_feedback must be a boolean or None")
     output_dir = writable_output(output_dir) if output_dir is not None else None
     root = resolve_artifact_root(bag, artifacts_name, output_dir=output_dir)
     suggested = Path(suggested).resolve() if suggested is not None else None
@@ -140,7 +148,8 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
     start = perf_counter()
     started_at = joint.utc_now()
     prepare_options = dict(workers=workers, rebuild_tracks=rebuild_tracks, rebuild_patches=rebuild_patches,
-                           buffer_s=buffer_s, ground_match_ns=ground_match_ns, check=check)
+                           buffer_s=buffer_s, ground_match_ns=ground_match_ns, check=check,
+                           strict_feedback=strict_feedback)
     train_progress = iter((0.0, 0.10, 0.20, 0.35))
     with ExitStack() as locks:
         locks.enter_context(store.run())
@@ -160,7 +169,7 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
         notify("four_lidars_optimization", 0.50, "Fitting the 18-parameter closed-loop LiDAR model")
         phase = perf_counter()
         endpoints = [segments["start_static"], segments["end_static"]]
-        endpoint_groups = [group for group in segmentation.to_static_groups(endpoints) if len(group["top"])]
+        endpoint_groups = [group for group in segmentation.to_static_groups(endpoints) if len(group[_RIG.reference_sensor])]
         ground_constraints = (joint.extract_flat_ground_constraints(tracks, endpoint_groups, match_ns=ground_match_ns)
                               if flat_ground_weight > 0 else None)
         mounts, fit = joint._refine(
@@ -176,9 +185,9 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
         phase = perf_counter()
         candidates = dict(tf_static=factory, calibrated=mounts)
         if comparison is not None:
-            candidates["suggested"] = joint.anchor(comparison, factory["front"])
+            candidates["suggested"] = joint.anchor(comparison, factory[_RIG.anchor])
         endpoint_roles = [segment["role"] for segment in endpoints
-                          if segment is not None and len(segment["sample_indices"]["top"])]
+                          if segment is not None and len(segment["sample_indices"][_RIG.reference_sensor])]
         static = dict(
             endpoint_roles=endpoint_roles,
             start_end=_static_score(tracks, clouds, endpoint_groups, candidates, workers, ground_match_ns),
@@ -198,11 +207,20 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
             holdout = _evaluate_holdout(holdout_store, bag, mounts, comparison, notify, holdout_options)
             timings["holdout"] = perf_counter() - phase
         notify("four_lidars_finalize", 0.98, "Publishing LiDAR transforms and diagnostics")
-        joint.write_mounts(root / relative, mounts, "Joint calibration from factory TF. Front fixed.")
+        initial_source = "rig_profile_measured_initial" if _RIG.family == "aps2" else "bag_tf_static"
+        joint.write_mounts(root / relative, mounts,
+                           f"Joint candidate from {initial_source}; {_RIG.anchor} anchor fixed.")
         store.record(relative)
         (root / "results/zero_leakage_failure.json").unlink(missing_ok=True)
         timings["total"] = perf_counter() - start
-        summary = dict(bag=str(bag), calibrated_extrinsics_yaml=str(root / relative),
+        summary = dict(bag=str(bag), rig_profile=_RIG.identity(), matching_pairs=[list(p) for p in joint.PAIRS],
+                       pair_status=_RIG.pair_status, measurements_ready=_RIG.measurements_ready,
+                       initial_mount_source=initial_source, baseline_label=initial_source,
+                       calibration_accepted=False,
+                       strict_feedback=strict_feedback,
+                       feedback_status=segments.get("feedback_status", "recorded_feedback" if wheel_used else "lidar_only_candidate"),
+                       candidate_only=_RIG.family == "aps2" and (not strict_feedback or not _RIG.measurements_ready),
+                       calibrated_extrinsics_yaml=str(root / relative),
                        lidar_extrinsics_sha256=sha256((root / relative).read_bytes()).hexdigest(),
                        segments_path=str(root / "segments.json"), segments=segmentation.segmentation_to_dict(segments),
                        wheel_used_for_segmentation=wheel_used, zero_leakage=isolation, sampling=sampling,
@@ -214,10 +232,11 @@ def run_four_lidars_calibration(bag, *, output_dir=None, holdout_bag=None, sugge
         if output_dir is not None:
             summary["artifacts"]["four_lidars_report"] = str(output_dir / "four_lidars_report.json")
         store.write_json(summary_path, summary)
-        parameters = dict(workers=workers, artifacts_name=artifacts_name, rebuild_tracks=rebuild_tracks,
+        parameters = dict(rig_profile=_RIG.identity(), workers=workers, artifacts_name=artifacts_name, rebuild_tracks=rebuild_tracks,
                           rebuild_patches=rebuild_patches, buffer_s=buffer_s, ground_match_ns=ground_match_ns,
                           flat_ground_weight=flat_ground_weight, suggested=str(suggested) if suggested else None,
-                          holdout_bag=str(holdout_bag) if holdout_bag else None)
+                          holdout_bag=str(holdout_bag) if holdout_bag else None,
+                          strict_feedback=strict_feedback)
         convergence = {key: fit[key] for key in ("iterations", "updates", "converged")}
         convergence["condition_number"] = fit["information"]["condition_number"]
         store.finish(bag_id=joint.bag_id(bag), started_at=started_at, finished_at=joint.utc_now(),
@@ -242,7 +261,7 @@ def _evaluate_holdout(store, train_bag, mounts, comparison, notify, options):
     notify("four_lidars_holdout", 0.92, "Scoring frozen LiDAR transforms on the holdout")
     candidates = dict(tf_static=factory, held_out=mounts)
     if comparison is not None:
-        candidates["suggested"] = joint.anchor(comparison, factory["front"])
+        candidates["suggested"] = joint.anchor(comparison, factory[_RIG.anchor])
     workers = options["workers"]
     phase = perf_counter()
     metrics = joint.score_holdout(tracks, frames, candidates, str(train_bag), workers)

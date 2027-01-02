@@ -1,5 +1,7 @@
 <h1 align="center">标定指标、质量门禁与交付判定</h1>
 
+> **APS2 的图和物理测量门禁独立于 APS1 案例。** 默认检查四条相邻共视边，不能套固定 5/5；缺少实测输入时不正式交付。详见 [APS2 指南](APS2_FOUR_AIRY.md)。
+
 <p align="center"><a href="../README.md">项目首页</a> &nbsp; · &nbsp; <a href="../docs/SCRIPTS.md">脚本手册</a> &nbsp; · &nbsp; <strong>质量门禁</strong> &nbsp; · &nbsp; <a href="../scripts/rviz/README.md">RViz2 验收</a> &nbsp; · &nbsp; <a href="../CHANGELOG.md">更新日志</a></p>
 
 [交付建议](#decision) · [GUI 验收表](#rows) · [9 项门禁](#checks) · [单位与参数](#units)
@@ -173,3 +175,6 @@ $$
 | **轮速内参 `s_v`** | 轮速线速度比例系数（修正轮胎半径/气压误差） |
 | **时间偏移 `lag` (`wheel_offset_s`, `s`)** | 轮速里程计相对激光雷达的时间对齐偏移 |
 | **Chamfer 距离 (`cm`)** | 两台雷达在对应三面体点集之间的双向最近邻平均距离（辅助参考，不单独触发门禁失败） |
+# APS2 profile 的门禁口径
+
+本文原有 APS1 数值/案例继续保留。APS2 使用 profile 配置的真实 sensor 列表与候选共视图：默认 front–left、front–right、left–rear、right–rear，覆盖度按该图计算，不能用 APS1 固定 5/5 代替后侧验证。图连通与数值收敛不能证明物理外参已验收；未提供实测 geometry、base/kit、四雷达初值、IMU 厂标及证据时保持候选状态，禁止正式交付。目标 ROI 与 RViz 不借用 APS1 车体裁切范围。操作及字段定义见 [APS2 指南](APS2_FOUR_AIRY.md)。

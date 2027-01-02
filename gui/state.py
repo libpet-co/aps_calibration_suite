@@ -16,9 +16,13 @@ from calib._calibration_runtime import output_lock, writable_output
 from calib.channel_bias import AIRY_SENSORS, format_mod4_summary
 from calib.target_eval import WEAK_FACE_MIN_INLIERS, observation_pairs, target_coverage
 from v05.lidar_cube_processing import PAIR_WARNING_LIMITS
+from calib.rig_profile import get_active_profile
 
 KIT = "sensor_kit_base_link"
-SENSORS = ("front", "left", "right", "top")
+PROFILE = get_active_profile()
+SENSORS = tuple(PROFILE.sensors)
+INITIAL_REFERENCE = '原厂' if PROFILE.family == 'aps1' else '测量初值'
+REFERENCE_POSE_LABEL = '/tf_static' if PROFILE.family == 'aps1' else '测量初值'
 MODES = ("locked_native_planes", "free_reextract")
 SCHEMES = ("calibrated", "tf_static", "suggested")
 ROI_FIELDS = tuple(f"{axis}_{limit}" for axis in "xyz" for limit in ("min", "max"))
@@ -36,6 +40,42 @@ GATES = {
     "base_link_keyframes": "base_link 关键帧",
     "target_eval": "V05 靶标复验",
 }
+
+
+def rig_review(report=None):
+    """Keep hardware readiness separate from numerical candidate quality."""
+    report = report or {}
+    recorded = report.get('rig_profile') or {}
+    ready = bool(recorded.get('measurements_ready', PROFILE.measurements_ready))
+    ready = ready and PROFILE.measurements_ready
+    missing = recorded.get('missing_measurements', PROFILE.missing_measurements())
+    candidate = (not ready or report.get('delivery_ready') is False or report.get('overall_status') == 'PENDING'
+                 or PROFILE.family != 'aps1' and (report.get('delivery_ready') is not True or
+                    any(gate.get('status') == 'PENDING' for gate in report.get('gates', {}).values())))
+    status_text = ('测量输入已提供，待标定验收' if ready else '硬件测量缺失，仅候选结果')
+    if PROFILE.family == 'aps1' and PROFILE.measurement_status == 'legacy_factory_inputs':
+        status_text = 'APS1 兼容参考（依录包原始外参）'
+    return dict(name=recorded.get('name', PROFILE.name), ready=ready, candidate_only=candidate,
+                missing_measurements=list(missing),
+                text=f"Rig: {recorded.get('name', PROFILE.name)} · " + status_text)
+
+
+def candidate_only(report):
+    return rig_review(report)['candidate_only']
+
+
+def rig_status_text(report=None):
+    review = rig_review(report)
+    legacy = PROFILE.family == 'aps1' and PROFILE.measurement_status == 'legacy_factory_inputs'
+    missing_geometry = [] if legacy else [key for key, value in PROFILE.vehicle_geometry.items() if value is None]
+    details = ('车体未测: ' + ', '.join(missing_geometry)) if missing_geometry else ''
+    if review['missing_measurements']:
+        details += (' · ' if details else '') + f"共 {len(review['missing_measurements'])} 项输入缺失；运行 check_rig_profile 查看明细"
+    return review['text'] + (' · ' + details if details else '')
+
+
+def reference_text(value):
+    return '' if value is None else str(value).replace('原厂', INITIAL_REFERENCE)
 
 WEAK_FACE_GUIDANCE = ("可能存在遮挡或弱面退化", "角点偏差不能单独判定标定异常", "建议优先参考视角完整的静止段")
 
@@ -77,15 +117,15 @@ def _find(parent, *names, directory=False):
 
 
 def _find_calibrated_tf_static(parent, artifacts):
-    suffix = "_calibrated_tf_static.yaml"
+    suffixes = ("_calibrated_tf_static.yaml", "_calibrated_tf_static.candidate.yaml")
     for key in ("calibrated_tf_static", "bag_calibrated_tf_static"):
         recorded = artifacts.get(key)
-        if recorded and Path(recorded).name.endswith(suffix):
+        if recorded and Path(recorded).name.endswith(suffixes):
             path = _find(parent, Path(recorded).name, recorded)
-            if path and path.name.endswith(suffix):
+            if path and path.name.endswith(suffixes):
                 return path
     # Reports created before this artifact was introduced can be backfilled in place.
-    candidates = [path for path in parent.glob(f"*{suffix}") if path.is_file()]
+    candidates = [path for suffix in suffixes for path in parent.glob(f"*{suffix}") if path.is_file()]
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -99,8 +139,13 @@ def load_report(report_path) -> dict:
     report = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(report, dict) or report.get("schema_version") != 1:
         raise ValueError("需要 schema_version=1 的 calibration_report.json")
-    if report.get("overall_status") not in ("PASS", "WARN", "FAIL"):
+    if report.get("overall_status") not in ("PASS", "WARN", "FAIL", "PENDING"):
         raise ValueError("报告缺少有效的 overall_status")
+    rig = report.get('rig_profile')
+    if rig is not None and any(rig.get(k) != v for k, v in PROFILE.identity().items()):
+        raise ValueError('报告 rig 与当前 profile 不匹配；请用对应 --rig-profile 重启应用。')
+    if rig is None and PROFILE.family != 'aps1':
+        raise ValueError('旧报告未记录 rig，不能作为 APS2 数据；请选择对应 profile 重新计算。')
     for section in ("gates", "artifacts", "four_lidars", "base_link", "target_eval"):
         if not isinstance(report.get(section), dict):
             raise ValueError(f"报告缺少有效的 {section}")
@@ -137,7 +182,8 @@ def load_report(report_path) -> dict:
         if scene and (scene / "clouds.npz").is_file():
             scenes[name] = scene
 
-    delivery = _find(parent, "sensor_kit_calibration.yaml", artifacts.get("sensor_kit_calibration"))
+    delivery = _find(parent, artifacts.get("sensor_kit_calibration"),
+                     "sensor_kit_calibration.candidate.yaml" if candidate_only(report) else "sensor_kit_calibration.yaml")
     calibrated_tf_static = _find_calibrated_tf_static(parent, artifacts)
     report["_gui"] = dict(
         report_path=path, sensor_kit_calibration=delivery,
@@ -205,7 +251,7 @@ def build_rviz_context(report):
     test = path(params.get("holdout_bag") or holdout.get("bag") or four.get("holdout_bag")
                 or base.get("holdout_bag"))
     new = path(gui.get("calibrated_tf_static"))
-    if not (new and new.name.endswith("_calibrated_tf_static.yaml") and new.is_file()):
+    if not (new and new.name.endswith(("_calibrated_tf_static.yaml", "_calibrated_tf_static.candidate.yaml")) and new.is_file()):
         new = _find_calibrated_tf_static(parent, artifacts) if parent else None
     if not new and not parent and bag and bag.is_dir():
         new = _find_calibrated_tf_static(bag, artifacts)
@@ -248,7 +294,9 @@ def display(value):
         return "—"
     if isinstance(value, float):
         return f"{value:.6g}"
-    return str(value)
+    if isinstance(value, str) and value == 'tf_static' and PROFILE.family != 'aps1':
+        return '测量初值 (tf_static)'
+    return reference_text(value)
 
 
 def _static_gate_details(gate):
@@ -279,7 +327,8 @@ def _static_gate_details(gate):
                 messages.append(f"{label} " + " · ".join(summary))
             continue
 
-        too_few = f"仅 {pairs} 对共视（至少需要 5 对）" if pairs is not None else "共视雷达对数不足（至少需要 5 对）"
+        required = 5 if PROFILE.family == 'aps1' else len(PROFILE.pairs)
+        too_few = f"仅 {pairs} 对共视（至少需要 {required} 对）" if pairs is not None else f"共视雷达对数不足（至少需要 {required} 对）"
         rms_increase = f"（{rms}）" if rms else ""
         span_increase = f"（{span}）" if span else ""
         if rms and rms1 < rms0:
@@ -397,12 +446,12 @@ def _convergence_summary(report, skipped):
              f" · 共地面 z_span {change('z_span_rms_cm')} cm"
              f" · 18×18 条件数 {fmt(lidar['summary']['condition_number'])}")
     if skipped:
-        return first + "\nbase_link 已跳过"
+        return reference_text(first + "\nbase_link 已跳过")
     check = (report.get("base_link") or {}).get("self_check") or {}
     motion = check.get("motion", {}).get("adapted", {}).get("all", {})
     ground = check.get("ground", {})
     height = _max_ground_height(ground)
-    return (first + f"\nbase_link（adapted 全工况）  滑窗平移 RMS {fmt(motion.get('translation_rms_cm'))} cm"
+    return reference_text(first + f"\nbase_link（adapted 全工况）  滑窗平移 RMS {fmt(motion.get('translation_rms_cm'))} cm"
             f" · 横向残差 RMS {fmt(motion.get('lateral_residual_rms_mps'), 4)} m/s"
             f" · 地面 z 中位数最大绝对值 {fmt(height)} cm")
 
@@ -417,7 +466,9 @@ def summarize_delivery_status(report):
     dynamic = "PASS" if all(s == "PASS" for s in core) else "WARN"
     if "FAIL" in core:
         dynamic = "FAIL"
-    return dict(dynamic_status=dynamic, dynamic_text=f"动态标定 {dynamic}",
+    if candidate_only(report):
+        dynamic = 'WARN'
+    return dict(dynamic_status=dynamic, dynamic_text=("仅候选 · 硬件待实测" if candidate_only(report) else f"动态标定 {dynamic}"),
                 target=_target_summary(report), convergence=_convergence_summary(report, skipped))
 
 
@@ -734,8 +785,9 @@ DIAGNOSTICS = {
     "four_lidars_convergence": ("补采转弯和建筑立面后重新标定", ("iterations",)),
     "four_lidars_condition": ("在多方向立面场地补采 8 字路线", ("rank", "condition_number")),
 }
-VISIBLE_PAIRS = ("front-top", "front-left", "front-right", "left-top", "right-top")
-LIDAR_NAMES = dict(front="前雷达", left="左雷达", right="右雷达", top="顶雷达")
+VISIBLE_PAIRS = (("front-top", "front-left", "front-right", "left-top", "right-top")
+                 if PROFILE.family == 'aps1' else tuple('-'.join(sorted(pair)) for pair in PROFILE.pairs))
+LIDAR_NAMES = dict(front="前雷达", left="左雷达", right="右雷达", top="顶雷达", rear="后雷达")
 
 
 def has_holdout(report):
@@ -748,6 +800,7 @@ def has_holdout(report):
 def _acceptance(item, status, result, advice="", detail="", *, kind="gate", page="four", high=False):
     if status not in ACCEPTANCE_LABELS:
         status = "SKIPPED"
+    result, advice, detail = map(reference_text, (result, advice, detail))
     return dict(item=item, status=status, result=result, advice=advice or "—", kind=kind, page=page,
                 label=ACCEPTANCE_LABELS[status],
                 details="\n".join(filter(None, (result, advice, detail))))
@@ -778,7 +831,8 @@ def _health_row(gates):
     elif status == "SKIPPED":
         result = "报告无雷达健康度数据"
     else:
-        result = ("前、左、右雷达正常" if statuses[0] == "PASS" else "通道未检测")
+        result = (("前、左、右雷达正常" if PROFILE.family == 'aps1' else
+                   "、".join(LIDAR_NAMES[s] for s in PROFILE.airy_sensors) + "正常") if statuses[0] == "PASS" else "通道未检测")
         result += "，" + ("误差均衡" if statuses[1] == "PASS" else "分对残差未检测")
     advice = f"检查{names or '雷达'}固件、角度表及安装" if status in ("FAIL", "WARN") else ""
     detail = _health_details(health) + "\n" + _consistency_details(consistency, multiples=True)
@@ -866,6 +920,9 @@ def _target_row(report):
     segments = target.get("segments", [])
     summary = _target_summary(report) if segments else target.get("summary") or gate.get("summary", {})
     status = gate.get("status", _quality(target))
+    pending = status == 'PENDING'
+    if pending:
+        status = 'REVIEW'
     if status not in ("PASS", "WARN", "FAIL"):
         return _acceptance("静态靶标复验", status, "暂无有效靶标复验数据", page="target")
     issues = summary.get("issues", [])
@@ -888,7 +945,8 @@ def _target_row(report):
             details.append(f"{summary['passed_observations']}/{summary['total_observations']} 次观测通过")
     details.extend(issues)
     details.append(_target_weak_face_summary(segments))
-    advice = "查看静态靶标 3D 复验，适当收缩ROI" if status != "PASS" else ""
+    advice = ('补采缺失的配置共视边后重新复验' if pending else
+              "查看静态靶标 3D 复验，适当收缩ROI" if status != "PASS" else "")
     return _acceptance("静态靶标复验", status, result, advice, "\n".join(filter(None, details)), page="target")
 
 
@@ -926,6 +984,8 @@ def delivery_decision(report, rows):
     statuses.add(report.get("overall_status"))
     if "FAIL" in statuses:
         return "FAIL"
+    if candidate_only(report):
+        return 'WARN'
     if "WARN" in statuses or any(row["status"] in ("WARN", "REVIEW", "FAIL") for row in rows):
         return "WARN"
     return "PASS"
@@ -1257,6 +1317,8 @@ def _html_report(report):
     target = summary["target"]
     convergence = escape(summary["convergence"]).replace("\n", "<br>")
     bag = escape(display(report.get("parameters", {}).get("bag")))
+    rig = rig_review(report)
+    rig_text = escape(rig['text'] + (' · ' + '；'.join(rig['missing_measurements']) if rig['missing_measurements'] else ''))
     mod4_columns = (("sensor", "Airy 雷达"), ("ptp_mm", "锯齿峰峰值 (mm)"), ("n_blocks", "有效块数"),
                     ("mod4_mm", "4 相位偏置 (mm)"), ("status", "补偿状态"))
     sections = (
@@ -1264,7 +1326,7 @@ def _html_report(report):
         ("四雷达标定诊断", (("condition_number", "18×18 条件数"), ("rank", "秩"), ("iterations", "迭代"),
                               ("convergence_status", "收敛"), ("zero_leakage", "零泄漏"),
                               ("leak_counts", "泄漏计数")), [lidar["summary"]]),
-        ("四雷达相对 /tf_static 修正量", CORRECTION_COLUMNS, lidar["corrections"]),
+        (f"四雷达相对 {REFERENCE_POSE_LABEL} 修正量", CORRECTION_COLUMNS, lidar["corrections"]),
         ("起止与全部静止自检", STATIC_COLUMNS, lidar["static"]),
         ("base_link ← sensor_kit_base_link 外参", POSE_COLUMNS, [base["extrinsics"]] if base["extrinsics"] else []),
         ("base_link 关键帧", KEYFRAME_COLUMNS, [base["keyframes"]] if base["keyframes"] else []),
@@ -1288,7 +1350,7 @@ tr:nth-child(even) td:not(.status){{background:#f7f9fb}}td{{white-space:nowrap}}
 .FAIL{{color:#972a2a;background:#ffe4e4}}.badge{{border-radius:4px;padding:3px 10px;font-size:.62em}}
 </style></head><body><main><header><h1>APS 标定验收报告 <span class="badge status {summary['dynamic_status']}">{summary['dynamic_text']}</span>
 <span class="badge status {target['status']}">{target['text']}</span></h1>
-<p>录包 {bag}</p><strong>核心收敛指标速览</strong><p>{convergence}</p></header>{''.join(_html_table(*section) for section in sections)}</main></body></html>
+<p>{rig_text}</p><p>录包 {bag}</p><strong>核心收敛指标速览</strong><p>{convergence}</p></header>{''.join(_html_table(*section) for section in sections)}</main></body></html>
 """
 
 
@@ -1314,6 +1376,9 @@ def export_diagnostics(report, export_dir):
 
 def export_delivery_bundle(report, export_dir) -> dict:
     """Publish the delivery YAMLs, source report JSON, and a self-contained HTML review."""
+    rig = report.get('rig_profile')
+    if (rig is None and PROFILE.family != 'aps1') or (rig is not None and any(rig.get(k) != v for k,v in PROFILE.identity().items())):
+        raise ValueError('导出报告 rig 不匹配；不能将旧 APS1 结果当成 APS2 候选。')
     raw = {key: value for key, value in report.items() if key != "_gui"}
     gui = report.get("_gui", {})
     delivery = gui.get("calibration_yaml")
@@ -1322,11 +1387,15 @@ def export_delivery_bundle(report, export_dir) -> dict:
         if not path:
             raise FileNotFoundError("报告未关联 sensor_kit_calibration.yaml")
         delivery = Path(path).read_bytes()
-    payloads = {
-        "sensor_kit_calibration.yaml": delivery,
-        "calibration_report.json": (json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(),
-        "calibration_report.html": _html_report(report).encode(),
-    }
+    candidate = candidate_only(report)
+    suffix = '.candidate' if candidate else ''
+    if candidate:
+        raw = dict(raw, delivery_ready=False, export_scope='candidate_only')
+    yaml_name, json_name, html_name = (f'sensor_kit_calibration{suffix}.yaml',
+                                     f'calibration_report{suffix}.json', f'calibration_report{suffix}.html')
+    payloads = {yaml_name: delivery,
+                json_name: (json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode(),
+                html_name: _html_report(report).encode()}
     tf_static = gui.get("calibrated_tf_static")
     tf_yaml = gui.get("calibrated_tf_static_yaml")
     if tf_static is None:
@@ -1337,13 +1406,16 @@ def export_delivery_bundle(report, export_dir) -> dict:
         if tf_static:
             tf_yaml = tf_static.read_bytes()
     if tf_static is not None:
-        payloads[tf_static.name] = tf_yaml
+        tf_name = tf_static.name
+        if candidate and not tf_name.endswith('.candidate.yaml'):
+            tf_name = tf_static.stem + '.candidate.yaml'
+        payloads[tf_name] = tf_yaml
     paths = _publish_files(export_dir, payloads)
-    exported = dict(sensor_kit_calibration=paths["sensor_kit_calibration.yaml"],
-                    calibration_report=paths["calibration_report.json"],
-                    calibration_report_html=paths["calibration_report.html"])
+    exported = dict(sensor_kit_calibration=paths[yaml_name],
+                    calibration_report=paths[json_name],
+                    calibration_report_html=paths[html_name])
     if tf_static is not None:
-        exported["calibrated_tf_static"] = paths[tf_static.name]
+        exported["calibrated_tf_static"] = paths[tf_name]
     return exported
 
 

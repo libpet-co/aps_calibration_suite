@@ -14,7 +14,8 @@ from time import perf_counter
 import numpy as np
 import yaml
 
-from . import DEFAULT_IMU_FRAME
+from . import DEFAULT_IMU_FRAME, rig_metadata
+from .rig_profile import get_active_profile
 from ._calibration_runtime import (
     CalibrationCancelled, ReadOnlySourceError, checkpoint, default_workers, output_lock,
     resolve_artifact_root, writable_output,
@@ -26,29 +27,38 @@ from .check_lidar_extrinsics import KIT, MAX_CONDITION
 from .calibrate_four_lidars_joint import DEFAULT_FLAT_GROUND_WEIGHT
 from .four_lidars import run_four_lidars_calibration
 
+RIG = get_active_profile()
+
 
 def _read_factory_tf(bag):
-    from .extract_motion import add_static_transforms, messages
+    from .extract_motion import add_static_transforms, messages, TransformGraph, apply_profile_priors
 
-    edges = {}
+    edges = TransformGraph()
     for _, raw in messages(bag, ["/tf_static"]):
         add_static_transforms(edges, raw)
+    edges.sources.update({edge: dict(source="recorded_tf_static", bag=str(bag)) for edge in edges})
+    apply_profile_priors(edges)
     return edges
 
 
 def _factory_geometry(bag, edges=None):
-    """Read the factory IMU and base_link transforms for --skip-base-link."""
+    """Resolve recorded/provided priors for --skip-base-link, never identity fallback."""
     from rclpy.serialization import deserialize_message
     from sensor_msgs.msg import Imu
 
     from .extract_motion import IMU, messages, resolve_tf
 
     imu_frame = DEFAULT_IMU_FRAME
+    observed = False
     for _, raw in messages(bag, [IMU]):
         frame = deserialize_message(raw, Imu).header.frame_id
         if frame.strip():
+            if observed and frame != imu_frame:
+                raise ValueError("Recording contains inconsistent raw IMU frame IDs")
             imu_frame = frame
-        break
+            observed = True
+    if RIG.family != "aps1" and (not observed or imu_frame != RIG.imu_frame):
+        raise ValueError("APS2 requires the actual selected front raw IMU frame; no legacy IMU fallback")
 
     if edges is None:
         edges = _read_factory_tf(bag)
@@ -59,9 +69,15 @@ def _factory_geometry(bag, edges=None):
 def _delivery_transforms(kit, base_pose, imu_frame, imu_pose, factory_edges):
     from .extract_motion import resolve_tf
 
+    if set(kit) != set(FRAMES.values()):
+        raise ValueError("LiDAR calibration must contain exactly the selected rig's four frames")
+    if RIG.family != "aps1" and imu_frame != RIG.imu_frame:
+        raise ValueError("IMU delivery frame differs from the selected rig")
     parents = [parent for parent, child in factory_edges if child == imu_frame]
     if len(parents) > 1:
         raise ValueError(f"Factory IMU frame {imu_frame} has multiple parents: {parents}")
+    if not parents and RIG.family != "aps1":
+        raise ValueError("IMU prior has no recorded/provided parent; cannot fabricate a calibration")
     imu_parent = parents[0] if parents else KIT
     if imu_parent != KIT:
         if imu_parent in kit:
@@ -117,6 +133,8 @@ def build_calibrated_tf_static(bag, calibrated_transforms, *, factory_edges=None
     """Merge a delivery YAML's nested poses into the training bag's static TF graph."""
     if factory_edges is None:
         factory_edges = _read_factory_tf(Path(bag))
+    if RIG.family != "aps1" and any(child in ("rslidar", "imu_link") for _, child in factory_edges):
+        raise ValueError("APS2 recording contains a foreign APS1 top/IMU TF branch; review it explicitly")
     calibrated = {(parent, child): {field: float(pose[field]) for field in _TF_FIELDS}
                   for parent, frames in calibrated_transforms.items() for child, pose in frames.items()}
     replaced = _unique_tf_parents(calibrated)
@@ -145,12 +163,12 @@ def build_calibrated_tf_static(bag, calibrated_transforms, *, factory_edges=None
         poses[edge] = pose
 
     preserved = set(factory)
-    anchor = (KIT, FRAMES["front"])
+    anchor = (KIT, FRAMES[RIG.anchor])
     if anchor in factory_edges and anchor in calibrated and np.allclose(
             factory_edges[anchor], pose_to_mat(calibrated[anchor]), rtol=0, atol=1e-12):
         preserved.add(anchor)
 
-    parent_order = ("base_link", KIT, FRAMES["front"])
+    parent_order = ("base_link", KIT, FRAMES[RIG.anchor])
     tree, preserved_by_parent = {}, {}
     for parent, child in sorted(poses, key=lambda edge: (
             parent_order.index(edge[0]) if edge[0] in parent_order else len(parent_order),
@@ -173,16 +191,19 @@ def format_calibrated_tf_static_yaml(vehicle_id, bag, tree, preserved_edges, *, 
                                      base_report=None, imu_parent=None, imu_frame=None) -> str:
     """Serialize the static TF tree with calibration provenance in YAML comments."""
     base_report = base_report or {}
-    factory_base = base_report.get("status") == "skipped"
+    factory_base = base_report.get("status") in ("skipped", "prior_only")
     if factory_base:
-        base_note = imu_note = "using factory TF (skip_base_link)"
+        base_note = imu_note = ("using factory TF (skip_base_link)" if RIG.family == "aps1" else
+                                "using recorded or measured profile priors; not dynamically calibrated")
     else:
         wheel = base_report.get("wheel_intrinsics", {})
         lag = wheel.get("wheel_offset_s", base_report.get("timing", {}).get("wheel_offset_s", "unavailable"))
         base_note = (f'{base_report.get("method", "base_link calibration")} '
                      f'(s_omega={wheel.get("s_omega", "unavailable")}, b_v={wheel.get("b_v", "unavailable")}, '
                      f's_v={wheel.get("s_v", "unavailable")}, lag={lag} s)')
-        imu_note = "IMU roll/pitch calibrated (x, y, z, yaw fixed to factory TF prior)"
+        imu_note = ("IMU roll/pitch calibrated (x, y, z, yaw fixed to factory TF prior)"
+                    if RIG.family == "aps1" else
+                    "candidate IMU roll/pitch fit; x, y, z, yaw retained from the supplied device prior")
     lines = [
         f"# {vehicle_id} calibrated static TF extrinsics (Autoware /tf_static tree format).",
         "# Units: x, y, z in meters; roll, pitch, yaw in radians (intrinsic ZYX / extrinsic XYZ).",
@@ -194,22 +215,25 @@ def format_calibrated_tf_static_yaml(vehicle_id, bag, tree, preserved_edges, *, 
         "#",
         "# Calibrated edges:",
         f"#   - base_link -> {KIT}: {base_note}",
-        f"#   - {KIT} -> rslidar_airy_{{left,right}}, rslidar: "
-        "18-DoF all-6-pairs closed-loop joint calibration (rslidar_airy_front fixed as anchor)",
+        f"#   - {KIT} -> {', '.join(FRAMES[s] for s in SENSORS if s != RIG.anchor)}: "
+        f"{6*(len(SENSORS)-1)}-DoF all-{len(PAIRS)}-pairs closed-loop joint calibration "
+        f"({FRAMES[RIG.anchor]} fixed as anchor)",
     ])
     if imu_parent and imu_frame:
         lines.append(f"#   - {imu_parent} -> {imu_frame}: {imu_note}")
-    lines.append("# Preserved factory /tf_static edges (not calibrated in this pipeline):")
+    lines.append("# Preserved factory /tf_static edges (not calibrated in this pipeline):"
+                 if RIG.family == "aps1" else
+                 "# Preserved recorded or supplied profile edges (not fitted in this pipeline):")
     for parent, children in preserved_edges.items():
-        labels = [f"{child} (anchor)" if (parent, child) == (KIT, FRAMES["front"]) else child
+        labels = [f"{child} (anchor)" if (parent, child) == (KIT, FRAMES[RIG.anchor]) else child
                   for child in children]
         lines.append(f"#   - {parent} -> {', '.join(labels)}")
     header = "\n".join(line.replace("\n", "\\n").replace("\r", "\\r") for line in lines)
     return header + "\n" + yaml.safe_dump(tree, sort_keys=False)
 
 
-def _tf_static_artifact_paths(out, bag, vehicle_id, *, write_to_bag=True):
-    filename = f"{vehicle_id}{_TF_STATIC_SUFFIX}"
+def _tf_static_artifact_paths(out, bag, vehicle_id, *, write_to_bag=True, candidate_only=False):
+    filename = f"{vehicle_id}{_TF_STATIC_SUFFIX}".replace(".yaml", ".candidate.yaml") if candidate_only else f"{vehicle_id}{_TF_STATIC_SUFFIX}"
     paths = {"calibrated_tf_static": out / filename}
     writable_output(paths["calibrated_tf_static"])
     if write_to_bag:
@@ -228,6 +252,12 @@ def export_calibrated_tf_static_from_report(report_path, *, output_dir=None, veh
     """Backfill the whole-vehicle YAML from a report and its existing delivery YAML."""
     report_path = Path(report_path).expanduser().resolve()
     report = json.loads(report_path.read_text(encoding="utf-8"))
+    recorded = report.get("rig_profile")
+    if recorded is not None and any(recorded.get(k) != v for k, v in RIG.identity().items()):
+        raise ValueError("Calibration report belongs to a different rig/profile revision")
+    if RIG.family != "aps1" and (recorded is None or not report.get("delivery_ready") or
+                                not recorded.get("measurements_ready") or not RIG.measurements_ready):
+        raise ValueError("APS2 full-vehicle export blocked: measured inputs/independent validation are pending")
     params = report["parameters"]
     bag = Path(params["bag"]).expanduser().resolve()
     vehicle_id = infer_vehicle_id(bag, vehicle_id or params.get("vehicle_id"))
@@ -259,7 +289,7 @@ def _static_metrics(score):
     pairs = score["point_to_plane"]["pairs"]
     results = {}
     for name in ("tf_static", "calibrated"):
-        stats = [pair[name]["overall"] for pair in pairs.values()]
+        stats = [pairs[f"{a}-{b}"][name]["overall"] for a, b in PAIRS if f"{a}-{b}" in pairs]
         count = sum(row["count"] for row in stats)
         rms = sqrt(sum(row["count"] * row["rms_mm"]**2 for row in stats if row["count"]) / count) if count else None
         supported = [(a, b) for a, b in PAIRS
@@ -313,7 +343,10 @@ def _health_gate(lidars):
 def _holdout_regression(scores):
     alerts = []
     checked = 0
+    active_directions = {f"{a}<-{b}" for a, b in RIG.directions}
     for name, direction in scores.get("directions", {}).items():
+        if RIG.family != "aps1" and name not in active_directions:
+            continue
         residuals = direction["residuals"]
         for surface in ("overall", "structure", "ground"):
             old, new = (residuals.get(label, {}).get(surface, {}) for label in ("tf_static", "held_out"))
@@ -350,13 +383,16 @@ def _consistency(lidars, scores):
                 if None not in residuals:
                     values[pair] = float(np.median(residuals))
             # Static scans often lack one non-overlapping pair.
-            if len(values) < (5 if source in ("all", "start_end") else 6):
+            minimum = (5 if source in ("all", "start_end") else 6) if RIG.family == "aps1" else len(PAIRS)
+            if len(values) < minimum:
                 continue
             sensors = {}
             for sensor in SENSORS:
                 related, others = [], []
                 for pair, value in values.items():
                     (related if sensor in pair.split("-") else others).append(value)
+                if not related or not others:
+                    continue
                 baseline = float(np.median(others))
                 if baseline > 0:
                     ratio = float(np.median(related)) / baseline
@@ -379,19 +415,91 @@ def _static_gate(static):
         reached = {SENSORS[0]}
         for _ in SENSORS[1:]:
             reached.update(sensor for pair in supported if reached.intersection(pair) for sensor in pair)
-        if fitted["supported_pairs"] < 5:
-            issues.append(f"{scope}: fewer than five LiDAR pairs have shared point-to-plane matches")
+        minimum = 5 if RIG.family == "aps1" else len(PAIRS)
+        if fitted["supported_pairs"] < minimum:
+            label = "five" if RIG.family == "aps1" else str(minimum)+" active"
+            issues.append(f"{scope}: fewer than {label} LiDAR pairs have shared point-to-plane matches")
         if reached != set(SENSORS):
             issues.append(f"{scope}: supported LiDAR pairs do not connect all four sensors")
         for metric in ("point_to_plane_rms_mm", "z_span_rms_cm"):
             if fitted[metric] is None or factory[metric] is None:
                 issues.append(f"{scope}: missing {metric}")
             elif fitted[metric] > factory[metric]:
-                issues.append(f"{scope}: {metric} increased from factory TF")
+                baseline = "factory TF" if RIG.family == "aps1" else "the supplied measured prior"
+                issues.append(f"{scope}: {metric} increased from {baseline}")
     alerts = [item for scope in scopes for item in _static_pair_alerts(static[scope], scope)]
     return dict(status="WARN" if issues or alerts else "PASS", pair_alerts=alerts,
                 endpoint_roles=static["endpoint_roles"],
                 metrics=scopes, issues=issues)
+
+
+def _target_gate(target):
+    status = str(target["status"]).upper()
+    gate = dict(status=status if status in ("PASS", "WARN", "FAIL", "SKIPPED", "PENDING") else "WARN")
+    summary = target.get("summary", {})
+    if not isinstance(summary, dict):
+        summary = {}
+    if "unique_pairs" in summary:
+        gate["summary"] = summary
+    if RIG.family == "aps1":
+        return gate
+
+    expected = {"-".join(sorted((a, b))) for a, b in PAIRS}
+
+    def canonical(name):
+        parts = name.split("-") if isinstance(name, str) else ()
+        return "-".join(sorted(parts)) if len(parts) == 2 and len(set(parts)) == 2 else None
+
+    covered, pair_statuses = set(), []
+    segments = target.get("segments")
+    if isinstance(segments, (list, tuple)):
+        source = "calibrated_segment_observations"
+        for segment in segments:
+            if not isinstance(segment, dict):
+                continue
+            candidate = segment.get("candidates", {}).get("calibrated", {})
+            observations = (candidate.get("locked_native_planes", {}).get("pairs")
+                            or candidate.get("free_reextract", {}).get("pairs", {}))
+            for name, observation in observations.items():
+                pair = canonical(name)
+                if pair not in expected or not isinstance(observation, dict):
+                    continue
+                quality = str(observation.get("status", observation.get("quality", "PENDING"))).upper()
+                pair_statuses.append("WARN" if quality == "WARNING" else quality)
+                if observation.get("matched_planes") == 3:
+                    covered.add(pair)
+    elif segments is not None:
+        source = "invalid_segment_observations"
+    else:
+        # Hooks may supply a summarized report, but an old bare PASS marker is
+        # not proof that all configured physical pairs saw a trihedral target.
+        source = "explicit_summary"
+        named = summary.get("covered_pairs", ())
+        if isinstance(named, (list, tuple)):
+            covered = {canonical(name) for name in named} & expected
+
+    missing = expected - covered
+    summary_consistent = all(
+        key not in summary or summary[key] == value for key, value in (
+            ("possible_pairs", len(expected)), ("unique_pairs", len(covered)),
+            ("missing_pairs", sorted(missing)), ("covered_pairs", sorted(covered))))
+    if source == "explicit_summary":
+        summary_consistent = summary_consistent and all(
+            key in summary for key in ("possible_pairs", "unique_pairs", "missing_pairs", "covered_pairs"))
+    complete = not missing and summary_consistent
+    gate["coverage"] = dict(source=source, status="PASS" if complete else "PENDING",
+                            possible_pairs=len(expected), unique_pairs=len(covered),
+                            covered_pairs=sorted(covered), missing_pairs=sorted(missing),
+                            summary_consistent=summary_consistent)
+    if "FAIL" in pair_statuses:
+        gate["status"] = "FAIL"
+    elif gate["status"] != "FAIL" and "WARN" in pair_statuses:
+        gate["status"] = "WARN"
+    elif gate["status"] == "PASS" and (not complete or any(s != "PASS" for s in pair_statuses)):
+        gate["status"] = "PENDING"
+    if not complete:
+        gate["reason"] = "All configured active pairs require observed three-plane target coverage"
+    return gate
 
 
 def _gates(lidars, base, target):
@@ -422,10 +530,7 @@ def _gates(lidars, base, target):
         missing = [name for name in ("straight", "left_turn", "right_turn") if counts[name] == 0]
         status = "FAIL" if counts["total"] == 0 else "WARN" if missing else "PASS"
         gates["base_link_keyframes"] = dict(status=status, counts=counts, missing_directions=missing)
-    status = str(target["status"]).upper()
-    gates["target_eval"] = dict(status=status if status in ("PASS", "WARN", "FAIL", "SKIPPED", "PENDING") else "WARN")
-    if "unique_pairs" in target.get("summary", {}):
-        gates["target_eval"]["summary"] = target["summary"]
+    gates["target_eval"] = _target_gate(target)
     return gates
 
 
@@ -506,7 +611,8 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
     The optional target hook receives the training bag and keyword arguments
     segments_path, lidar_extrinsics_yaml, output_dir, suggested, progress_cb
     (stage-local fraction) and cancel_check, and returns a JSON-ready dict.
-    Skipping base_link fills the IMU and base transforms from factory TF.
+    Skipping base_link preserves the recorded/supplied IMU and base priors;
+    APS2 then publishes candidate artifacts without a dynamic base fit.
     """
     start = perf_counter()
     notify = partial(checkpoint, progress_cb, cancel_check)
@@ -519,14 +625,15 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
     root = resolve_artifact_root(bag, artifacts_name, output_dir=out)
     if out is None:
         out = writable_output(root / "delivery")
-    tf_paths = _tf_static_artifact_paths(out, bag, vehicle_id)
+    tf_paths = _tf_static_artifact_paths(out, bag, vehicle_id) if RIG.family == "aps1" else None
     params = dict(bag=str(bag), vehicle_id=vehicle_id, holdout_bag=str(holdout_bag) if holdout_bag else None,
                   suggested=str(suggested) if suggested else None, output_dir=str(out),
                   artifacts_name=artifacts_name, workers=workers, rebuild_tracks=rebuild_tracks,
                   rebuild_patches=rebuild_patches, rebuild_motion=rebuild_motion, buffer_s=buffer_s,
                   skip_base_link=skip_base_link, skip_target_eval=skip_target_eval,
                   enable_mod4_desawtooth=enable_mod4_desawtooth, flat_ground_weight=flat_ground_weight,
-                  target_eval_hook_supplied=target_eval_fn is not None)
+                  target_eval_hook_supplied=target_eval_fn is not None,
+                  rig_profile=RIG.identity())
     with output_lock(out, name=".calibration_pipeline.lock"):
         phase = perf_counter()
         lidars = run_four_lidars_calibration(
@@ -534,7 +641,8 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
             holdout_bag=holdout_bag, suggested=suggested, artifacts_name=artifacts_name,
             workers=workers, rebuild_tracks=rebuild_tracks, rebuild_patches=rebuild_patches,
             buffer_s=buffer_s, flat_ground_weight=flat_ground_weight,
-            progress_cb=_scaled_progress(notify, 0.0, 0.60), cancel_check=cancel_check)
+            progress_cb=_scaled_progress(notify, 0.0, 0.60), cancel_check=cancel_check,
+            **({"strict_feedback": not skip_base_link} if RIG.family != "aps1" else {}))
         timings = {"four_lidars": perf_counter() - phase}
         relative = Path(lidars["calibrated_extrinsics_yaml"])
         lidar_yaml = relative.read_bytes()
@@ -549,7 +657,7 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
         def run_base(progress, cancelled):
             started = perf_counter()
             if skip_base_link:
-                progress("base_link_skipped", 0., "Using factory IMU and base_link transforms")
+                progress("base_link_skipped", 0., "Using recorded/provided IMU and base_link priors")
                 result = None
                 geometry = _factory_geometry(bag, factory_edges)
             else:
@@ -585,15 +693,36 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
         kit = yaml.safe_load(lidar_yaml)[KIT]
         transforms, imu_parent = _delivery_transforms(kit, base_pose, imu_frame, imu_pose, factory_edges)
         tree, preserved = build_calibrated_tf_static(bag, transforms, factory_edges=factory_edges)
-        base_report = base or {"status": "skipped", "imu_frame": imu_frame}
+        base_report = base or {"status": "skipped" if RIG.family == "aps1" else "prior_only", "imu_frame": imu_frame}
         tf_yaml = format_calibrated_tf_static_yaml(
             vehicle_id, bag, tree, preserved, holdout_bag=holdout_bag,
             base_report=base_report, imu_parent=imu_parent, imu_frame=imu_frame)
 
         gates = _gates(lidars, base, target)
+        if RIG.family != "aps1":
+            gates["measured_inputs"] = dict(status="PASS" if RIG.measurements_ready else "PENDING",
+                                           missing=list(RIG.missing_measurements()))
+            required_checks = 2*len(PAIRS)*3
+            held_out = holdout_bag is not None and gates["holdout_regression"].get("checked", 0) >= required_checks
+            gates["independent_validation"] = dict(status="PASS" if held_out else "PENDING",
+                required_direction_surface_checks=required_checks,
+                reason=None if held_out else "Independent holdout with all active pair directions/surfaces required")
+            gates["base_prior_only"] = dict(status="PENDING" if skip_base_link else "PASS",
+                                            reason="Base/IMU priors were preserved, not dynamically calibrated" if skip_base_link else None)
+            required = ("zero_leakage", "four_lidars_convergence", "four_lidars_condition", "sensor_health",
+                        "per_lidar_consistency", "holdout_regression", "static_self_check", "base_link_keyframes", "target_eval")
+            missing_evidence = {name: gates[name]["status"] for name in required if gates[name]["status"] != "PASS"}
+            gates["delivery_evidence"] = dict(status="PENDING" if missing_evidence else "PASS",
+                                               incomplete=missing_evidence)
         statuses = {gate["status"] for gate in gates.values()}
-        overall = "FAIL" if "FAIL" in statuses else "WARN" if "WARN" in statuses else "PASS"
-        yaml_path = out / "sensor_kit_calibration.yaml"
+        overall = ("FAIL" if "FAIL" in statuses else "PENDING" if RIG.family != "aps1" and "PENDING" in statuses
+                   else "WARN" if "WARN" in statuses else "PASS")
+        delivery_ready = RIG.family == "aps1" or (RIG.measurements_ready and holdout_bag is not None and
+                         not skip_base_link and not statuses.intersection({"FAIL", "WARN", "PENDING"}))
+        if tf_paths is None:
+            tf_paths = _tf_static_artifact_paths(out, bag, vehicle_id, write_to_bag=delivery_ready,
+                                                 candidate_only=not delivery_ready)
+        yaml_path = out / ("sensor_kit_calibration.yaml" if delivery_ready else "sensor_kit_calibration.candidate.yaml")
         report_path = out / "calibration_report.json"
         artifacts = dict(sensor_kit_calibration=str(yaml_path), calibration_report=str(report_path),
                          four_lidars=lidars["artifacts"], target_eval=target.get("artifacts", {}),
@@ -604,10 +733,15 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
             artifacts["base_link"] = base["artifacts"]
         timings["total"] = perf_counter() - start
         report = dict(schema_version=1, overall_status=overall, gates=gates, parameters=params, timings=timings,
+                      rig_profile=rig_metadata(), delivery_ready=delivery_ready,
+                      candidate_only=not delivery_ready, calibration_accepted=False, applied=False,
                       artifacts=artifacts, four_lidars=lidars,
                       base_link=base_report,
                       imu_parent=imu_parent,
-                      transform_sources=dict(lidars="calibrated", imu_and_base="tf_static" if base is None else "calibrated"),
+                      transform_sources=dict(lidars="calibrated", imu_and_base=("tf_static" if RIG.family == "aps1" else "recorded_or_profile_prior") if base is None else "calibrated",
+                          initial_mount_source="factory_tf_static" if RIG.family == "aps1" else "rig_profile_measured_initial"),
+                      prior_provenance={f"{a}<-{b}": source for (a, b), source in getattr(factory_edges, "sources", {}).items()},
+                      replaced_recorded_priors=getattr(factory_edges, "replaced_recorded", []),
                       target_eval=target)
         # Validate strict JSON before publishing the final deliverables.
         json.dumps(report, allow_nan=False)
@@ -616,12 +750,15 @@ def run_calibration_pipeline(bag, *, output_dir=None, holdout_bag=None, suggeste
             write_output(path, tf_yaml)
         write_json(report_path, report)
     if progress_cb is not None:
-        progress_cb("pipeline_finalize", 1.0, "Calibration delivery published")
+        progress_cb("pipeline_finalize", 1.0, "Calibration delivery published" if delivery_ready else
+                    "Candidate calibration artifacts published; measured inputs/validation remain pending")
     return report
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rig-profile", default=argparse.SUPPRESS,
+                        help="Rig selected before imports: aps1 (default), aps2, or measured profile YAML")
     parser.add_argument("bag", type=Path, help="Training ROS 2 MCAP bag directory")
     parser.add_argument("--output-dir", type=Path, help="Delivery directory (default: <bag>/<artifacts-name>/delivery)")
     parser.add_argument("--vehicle-id", help="Vehicle ID for the whole-vehicle static TF YAML")
@@ -633,16 +770,22 @@ def parse_args(argv=None):
     parser.add_argument("--rebuild-patches", action="store_true")
     parser.add_argument("--rebuild-motion", action="store_true")
     parser.add_argument("--buffer-s", type=float, default=0.0, help="Seconds withheld on both sides of each stop")
-    parser.add_argument("--skip-base-link", action="store_true", help="Deliver the factory IMU and base_link transforms")
+    parser.add_argument("--skip-base-link", action="store_true",
+                        help="Deliver the factory IMU and base_link transforms" if RIG.family == "aps1" else
+                        "Keep supplied IMU/base priors and produce a relative-only candidate")
     parser.add_argument("--skip-target-eval", action="store_true")
     parser.add_argument("--mod4-desawtooth", dest="enable_mod4_desawtooth",
                         action=argparse.BooleanOptionalAction, default=True,
                         help="Enable in-memory Airy Mod-4 desawtooth compensation for target evaluation")
     parser.add_argument("--flat-ground-weight", type=float, default=DEFAULT_FLAT_GROUND_WEIGHT,
-                        help="Weight for the top-referenced endpoint ground constraint (default: %(default)s)")
+                        help=f"Weight for the {RIG.ground_reference}-referenced endpoint ground constraint (default: %(default)s)")
     parser.add_argument("--no-flat-ground-constraint", action="store_true",
                         help="Disable the endpoint ground constraint")
     args = parser.parse_args(argv)
+    if hasattr(args, "rig_profile"):
+        from .rig_profile import bootstrap_profile
+        bootstrap_profile(["--rig-profile", args.rig_profile])
+        del args.rig_profile
     if args.vehicle_id:
         try:
             infer_vehicle_id(args.bag, args.vehicle_id)
@@ -668,7 +811,9 @@ def main(argv=None):
     except (CalibrationCancelled, KeyboardInterrupt):
         return 130
     print(f"{report['overall_status']} {report['artifacts']['calibration_report']}")
-    return int(report["overall_status"] == "FAIL")
+    if report["overall_status"] == "FAIL":
+        return 1
+    return 2 if RIG.family != "aps1" and not report.get("delivery_ready") else 0
 
 
 if __name__ == "__main__":

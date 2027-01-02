@@ -14,6 +14,9 @@ from .check_lidar_extrinsics import (
     MIN_MATCHES, OUT, ROOT, SENSORS, TOPICS, bag_messages, evaluate, fingerprint,
     interpolate_poses, inverse, load_cache, nearest_indices, transform,
 )
+from .rig_profile import get_active_profile
+
+_RIG = get_active_profile()
 
 
 MAP_RADIUS_NS = 4_000_000_000
@@ -59,21 +62,22 @@ def scan_velocities(track):
 
 
 def select_scans(tracks, velocities):
-    top = tracks["top"]
+    reference = _RIG.reference_sensor
+    top = tracks[reference]
     times = top["times_ns"]
-    selected = {"top": list(velocities["top"])}
-    for sensor in SENSORS[1:]:
+    selected = {reference: list(velocities[reference])}
+    for sensor in (s for s in SENSORS if s != reference):
         source_times = tracks[sensor]["times_ns"]
         ids = np.asarray(list(velocities[sensor]), dtype=int)
         ids = ids[(source_times[ids] >= times[0]) & (source_times[ids] <= times[-1])]
         if not len(ids):
-            raise ValueError(f"{sensor}: no qualified scans in the top trajectory time range")
+            raise ValueError(f"{sensor}: no qualified scans in the {reference} trajectory time range")
         top_poses, lo, hi = interpolate_poses(times, top["poses"], source_times[ids])
         good = ((top["flags"][lo] == 0) & (top["flags"][hi] == 0) &
                 (times[hi] - times[lo] <= MAX_GAP_NS))
         ids, top_poses = ids[good], top_poses[good]
         if not len(ids):
-            raise ValueError(f"{sensor}: no qualified top interpolation support")
+            raise ValueError(f"{sensor}: no qualified {reference} interpolation support")
         _, first = np.unique((source_times[ids] - source_times[0]) // SAMPLE_NS, return_index=True)
         selected[sensor] = dict(zip(ids[first], top_poses[first]))
     return selected
@@ -99,14 +103,14 @@ def read_scans(bag, tracks, selected, velocities):
         if msg.header.frame_id != FRAMES[sensor]:
             raise ValueError(f"{bag.name} {sensor}: unexpected frame {msg.header.frame_id}")
         try:
-            points, offsets = unpack_timed_pc2(msg, 22 if sensor == "top" else 18)
+            points, offsets = unpack_timed_pc2(msg, _RIG.max_range_m[sensor])
         except ValueError:
             continue
         expected[sensor].pop(time)
         keep = np.einsum("ij,ij->i", points, points) >= 0.25**2
         points = deskew_points(points[keep], offsets[keep], *velocities[sensor][index])
         patches, normals = extract_planar_patches(points)
-        if sensor == "top":
+        if sensor == _RIG.reference_sensor:
             pose = tracks[sensor]["poses"][index]
             patches, normals = apply_tf(patches, pose), normals @ pose[:3, :3].T
         clouds[sensor][index] = patches, normals
@@ -147,19 +151,20 @@ def prepare(bag, tracks, top_mount):
     selected = select_scans(tracks, velocities)
     print(bag.name, "reading MCAP and independently deskewing", flush=True)
     clouds = read_scans(bag, tracks, selected, velocities)
-    top_times = tracks["top"]["times_ns"]
-    top_flags = tracks["top"]["flags"]
+    reference = _RIG.reference_sensor
+    top_times = tracks[reference]["times_ns"]
+    top_flags = tracks[reference]["flags"]
     frames, sampling = {}, {}
-    for sensor in SENSORS[1:]:
+    for sensor in (s for s in SENSORS if s != reference):
         times = tracks[sensor]["times_ns"]
         frames[sensor], map_scans = [], []
         for index, top_pose in selected[sensor].items():
             neighbors = window_indices(top_times, top_flags, times[index])
-            neighbors = sorted((i for i in neighbors if i in clouds["top"]),
+            neighbors = sorted((i for i in neighbors if i in clouds[reference]),
                                key=lambda i: abs(top_times[i] - times[index]))
             if not neighbors:
-                raise ValueError(f"{bag.name} {sensor}: empty top neighborhood")
-            patches, normals = zip(*(clouds["top"][i] for i in neighbors))
+                raise ValueError(f"{bag.name} {sensor}: empty {reference} neighborhood")
+            patches, normals = zip(*(clouds[reference][i] for i in neighbors))
             points = np.concatenate(patches)
             cells = np.floor(points / MAP_VOXEL_M).astype(np.int64)
             cells -= cells.min(axis=0)
@@ -176,8 +181,11 @@ def prepare(bag, tracks, top_mount):
                                 last_offset_s=float(offsets[-1]),
                                 track_duration_s=float((times[-1] - times[0]) * 1e-9),
                                 max_sample_gap_s=float(np.diff(offsets).max(initial=0)),
-                                top_scans_per_map_min=min(map_scans),
-                                top_scans_per_map_max=max(map_scans))
+                                reference_sensor=reference,
+                                reference_scans_per_map_min=min(map_scans),
+                                reference_scans_per_map_max=max(map_scans))
+        if _RIG.family == "aps1":
+            sampling[sensor].update(top_scans_per_map_min=min(map_scans), top_scans_per_map_max=max(map_scans))
         print(bag.name, sensor, sampling[sensor], flush=True)
     return frames, sampling
 
@@ -281,13 +289,14 @@ def corrections(mount, prior):
 
 
 def paired_ground_correction(tracks, suggested, sensor):
-    top, other = tracks["top"], tracks[sensor]
+    reference = _RIG.ground_reference
+    top, other = tracks[reference], tracks[sensor]
     top_times, sensor_times = top["ground_times_ns"], other["ground_times_ns"]
     if not len(top_times) or not len(sensor_times):
         return dict(count=0, delta_z_cm=None)
     nearest = nearest_indices(sensor_times, top_times)
     use = np.abs(top_times - sensor_times[nearest]) <= GROUND_MATCH_NS
-    p = top["planes"][use] @ inverse(suggested["top"])
+    p = top["planes"][use] @ inverse(suggested[reference])
     q = other["planes"][nearest[use]] @ inverse(suggested[sensor])
     diff = 100 * (q[:, 3] / q[:, 2] - p[:, 3] / p[:, 2])
     return dict(count=len(diff), delta_z_cm=float(np.median(diff)) if len(diff) else None)
@@ -298,7 +307,7 @@ def compare_diagnostics(tracks, suggested, prior_report, sensor, point_cloud):
     ground = paired_ground_correction(tracks, suggested, sensor)
     prior_ground = prior_report["ground"]["suggested"]["sensors"]
     ground["reported_unpaired_p50_difference_cm"] = (
-        prior_ground["top"]["height_cm"]["p50"] - prior_ground[sensor]["height_cm"]["p50"])
+        prior_ground[_RIG.ground_reference]["height_cm"]["p50"] - prior_ground[sensor]["height_cm"]["p50"])
     comparison = {}
     for key, value in point_cloud.items():
         reference = ground["delta_z_cm"] if key == "delta_z_cm" else hand_eye.get(key)
@@ -310,6 +319,7 @@ def compare_diagnostics(tracks, suggested, prior_report, sensor, point_cloud):
 
 
 def main():
+    reference = _RIG.reference_sensor
     prior = yaml.safe_load((ROOT / "data/suggested_extrinsics.yaml").read_text())[KIT]
     suggested = {s: pose_to_mat(prior[FRAMES[s]]) for s in SENSORS}
     baseline = json.loads((OUT / "report.json").read_text())["bags"]
@@ -321,10 +331,10 @@ def main():
         original = load_cache(OUT / name / "tf_static.npz", key)
         if any(track is None for track in tracks.values()) or original is None:
             raise ValueError(f"{bag.name}: missing or stale LiDAR/TF cache")
-        frames, sampling = prepare(bag, tracks, suggested["top"])
+        frames, sampling = prepare(bag, tracks, suggested[reference])
         prepared[name] = tracks, original, frames
-        mounts, fits, comparison = {"top": suggested["top"]}, {}, {}
-        for sensor in SENSORS[1:]:
+        mounts, fits, comparison = {reference: suggested[reference]}, {}, {}
+        for sensor in (s for s in SENSORS if s != reference):
             mounts[sensor], fits[sensor] = refine(frames[sensor], suggested[sensor])
             correction = corrections(mounts[sensor], suggested[sensor])
             comparison[sensor] = compare_diagnostics(tracks, suggested, baseline[name], sensor, correction)
@@ -340,29 +350,29 @@ def main():
         holdout["refined_on"] = train
         holdout["point_to_plane"] = {
             sensor: score(frames[sensor], {
-                label: suggested["top"] @ inverse(mounts["top"]) @ mounts[sensor]
+                label: suggested[reference] @ inverse(mounts[reference]) @ mounts[sensor]
                 for label, mounts in mounts_by_label.items()})
-            for sensor in SENSORS[1:]}
+            for sensor in SENSORS if sensor != reference}
         metrics = evaluate(tracks, mounts_by_label)
         holdout["motion_pairs"], holdout["ground"] = metrics["pairs"], metrics["ground"]
 
     differences = {}
-    for sensor in SENSORS[1:]:
+    for sensor in (s for s in SENSORS if s != reference):
         first, second = [corrections(trained[name][sensor], suggested[sensor]) for name in BAGS]
         differences[sensor] = {key: abs(first[key] - second[key]) for key in CORRECTION_KEYS}
     report = dict(
-        bags=report_bags, frame=KIT,
+        bags=report_bags, frame=KIT, rig_profile=_RIG.identity(), reference_sensor=reference,
         correction_definition="R_new = Rotation.from_euler('xyz', [delta_roll, delta_pitch, delta_yaw]) "
                               "@ R_suggested; t_new = t_suggested + [delta_x, delta_y, delta_z] in kit "
-                              "axes. Top suggested mount fixed. Angles in degrees and translations in cm.",
-        relative_mount="T_top_from_sensor = inv(T_kit_from_top) @ T_kit_from_sensor",
-        ground_reference="Signed top minus Airy height in suggested kit coordinates, median of nearest "
+                              f"axes. {reference} suggested mount fixed. Angles in degrees and translations in cm.",
+        relative_mount=f"T_{reference}_from_sensor = inv(T_kit_from_{reference}) @ T_kit_from_sensor",
+        ground_reference=f"Signed {_RIG.ground_reference} minus sensor height in suggested kit coordinates, median of nearest "
                          "time-matched native planes (within 40 ms), equivalent to additive kit delta_z "
                          "at fixed prior rotation. Unpaired per-sensor p50 difference from the prior "
                          "report is also included.",
         point_to_plane_definition="Absolute residual median and unweighted RMS on shared source "
                                   "patches with separately queried matches for each mount. Ground "
-                                  "classification uses each matched top normal in local suggested kit axes.",
+                                  f"classification uses each matched {reference} normal in local suggested kit axes.",
         independent_deskew="Each scanner uses its own cached midpoint motion, centered when both "
                            "adjacent intervals pass quality, one-sided otherwise.",
         validation="Each bag fits independently from suggested mounts using only its own scans and "

@@ -16,14 +16,16 @@ import sqlite3
 import numpy as np
 import yaml
 from scipy.spatial.transform import Rotation, Slerp
+from calib.rig_profile import get_active_profile
 
 WORKSPACE = Path(__file__).resolve().parents[1]
 DEFAULT_BAG = WORKSPACE / 'data/cube_front_left_pose02'
-FRONT = 'rslidar_airy_front'
+PROFILE = get_active_profile()
+FRONT = PROFILE.frames[PROFILE.anchor]
 KIT = 'sensor_kit_base_link'
 BASE = 'base_link'
-SIDES = ('front', 'left', 'right')
-MAPPING_SIDES = ('front', 'left', 'right', 'top')
+SIDES = ('front', 'left', 'right') if PROFILE.family == 'aps1' else tuple(PROFILE.sensors)
+MAPPING_SIDES = tuple(PROFILE.sensors)
 ALL_SIDES = MAPPING_SIDES
 # Compatibility mapping for viewer configuration files written before the
 # calibration set became an explicit list.  New code uses
@@ -33,13 +35,16 @@ LEGACY_CALIBRATION_TARGETS = {
     'front-top': ('front', 'top'),
 }
 COLORS = {'front': '#2b80df', 'left': '#25a05c', 'right': '#e66124',
-          'top': '#8e44ad'}
+          'top': '#8e44ad', 'rear': '#8e44ad'}
 POINT_TYPES = {1:'i1', 2:'u1', 3:'i2', 4:'u2', 5:'i4', 6:'u4', 7:'f4', 8:'f8'}
 
 
 def lidar_topic(side):
     """Return the real raw point-cloud topic for a logical radar side."""
-    return f'/sensing/lidar/{side}/pointcloud_raw_ex'
+    if side not in PROFILE.sensors:
+        raise ValueError(f'{side!r} 不属于当前 rig {PROFILE.name}')
+    return next((topic for topic, sensor in PROFILE.topics.items() if sensor == side),
+                f'/sensing/lidar/{side}/pointcloud_raw_ex')
 
 
 @dataclass(frozen=True)
@@ -151,6 +156,19 @@ class Bag:
 
 
 def static_edges(bag):
+    if PROFILE.family != 'aps1':
+        edges = {}
+        for side, pose in PROFILE.initial_mounts.items():
+            if pose is None:
+                raise ValueError(f'当前 rig 缺少 {side} 实测初值；不会采用 APS1 外参或生成单位变换。')
+            edges[KIT, PROFILE.frames[side]] = Transform(
+                Rotation.from_euler('xyz', [pose[k] for k in ('roll', 'pitch', 'yaw')]),
+                np.array([pose[k] for k in 'xyz']))
+        if PROFILE.base_to_kit is not None:
+            pose = PROFILE.base_to_kit
+            edges[BASE, KIT] = Transform(Rotation.from_euler('xyz', [pose[k] for k in ('roll', 'pitch', 'yaw')]),
+                                         np.array([pose[k] for k in 'xyz']))
+        return edges
     from rclpy.serialization import deserialize_message
     from tf2_msgs.msg import TFMessage
 
@@ -394,6 +412,8 @@ class AccumulationRequest:
     def active_sides(self):
         if self.calibration_sides:
             return tuple(self.calibration_sides)
+        if PROFILE.family != 'aps1':
+            return tuple(PROFILE.sensors)
         return LEGACY_CALIBRATION_TARGETS.get(
             self.calibration_target, LEGACY_CALIBRATION_TARGETS['front-left-right'])
 
@@ -514,6 +534,8 @@ def accumulate(request, progress=None, cancelled=None):
         if first is None:
             raise ValueError(f'No scans recorded for {side}.')
         sensor_frames[side] = deserialize_message(first[1], PointCloud2).header.frame_id
+        if PROFILE.family != 'aps1' and sensor_frames[side] != PROFILE.frames[side]:
+            raise ValueError(f'{side} raw frame must be {PROFILE.frames[side]}, got {sensor_frames[side]}; no rear/top alias')
     if sensor_frames['front'] != FRONT:
         raise ValueError(f'Front raw scans must be in {FRONT}, got {sensor_frames["front"]}.')
     mounts = sensor_mounts(static, sensor_frames, request)

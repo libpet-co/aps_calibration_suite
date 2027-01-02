@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 from ._calibration_runtime import default_workers
 from .align_relative_3d import apply_tf, deskew_points, extract_planar_patches, ordered_blocks, point_pool
 from .calibrate_flat_ground import SENSORS, pose_to_mat
+from .calibrate_base import validate_run_profile
 
 I3 = np.eye(3)
 
@@ -138,6 +139,7 @@ def run(path, out, calibration=None, bias_only=False, workers=None):
 def _run(path, out, calibration, bias_only, workers, pool):
     with np.load(path) as data:
         run = dict(data)
+    sensors, reference = validate_run_profile(run)
     if str(run["mode"]) != "lo":
         raise ValueError("需要 --pure 缓存")
     with np.load(path.with_suffix(".scans.npz")) as data:
@@ -153,7 +155,7 @@ def _run(path, out, calibration, bias_only, workers, pool):
         mode = "bias" if bias_only else "corrected"
         if not bias_only:
             kit_imu = pose_to_mat(report["candidate"])
-    imu_top = np.linalg.inv(kit_imu) @ run["mounts"][SENSORS.index("top")]
+    imu_reference = np.linalg.inv(kit_imu) @ run["mounts"][sensors.index(reference)]
     imu = run["gyro"].copy()
     imu[:, 0] -= params[5]
     filt = Filter(imu[imu[:, 0] < imu[0, 0]+.5, 1:], params[6:12])
@@ -168,17 +170,17 @@ def _run(path, out, calibration, bias_only, workers, pool):
         if track:
             filt.propagate(imu, track[-1][0], t)
         omega = np.array([np.interp(t, imu[:, 0], c) for c in imu[:, 1:4].T])-filt.bg
-        v = filt.r.T @ filt.v + np.cross(omega, imu_top[:3, 3])
-        R = imu_top[:3, :3]
+        v = filt.r.T @ filt.v + np.cross(omega, imu_reference[:3, 3])
+        R = imu_reference[:3, :3]
         xyz = deskew_points(scan[:, :3], scan[:, 3], R.T @ omega, R.T @ v)
         pts, normals = extract_planar_patches(xyz, workers, pool=pool)
-        pts, normals = apply_tf(pts, imu_top), normals @ R.T
+        pts, normals = apply_tf(pts, imu_reference), normals @ R.T
         if local:
             quality.append(filt.update(local, pts, normals, workers=workers, pool=pool))
             update_iterations.append(filt.last_update_iterations)
             update_converged.append(filt.last_update_converged)
         local = local[-2:] + [(apply_tf(pts, filt.pose()), normals @ filt.r.T)]
-        track.append([t, *(filt.pose() @ imu_top).ravel()])
+        track.append([t, *(filt.pose() @ imu_reference).ravel()])
         biases.append(np.r_[filt.bg, filt.ba])
         if len(track) % 200 == 0:
             print(path.stem, mode, len(track), quality[-1], flush=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command-line entry point for the APS calibration pipeline."""
+"""Calibration CLI. Select --rig-profile aps1|aps2|PATH before imports/workers."""
 from pathlib import Path
 import sys
 

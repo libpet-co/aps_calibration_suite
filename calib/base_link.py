@@ -19,6 +19,10 @@ from .check_lidar_extrinsics import KIT, fingerprint
 from .calibrate_four_lidars_joint import (
     _cancellable_process_pool, _wait_for_jobs, write_json, write_output,
 )
+from .rig_profile import get_active_profile
+from . import rig_metadata
+
+RIG = get_active_profile()
 
 
 # Bump when iterated_lio or any of its numerical dependencies changes.
@@ -39,7 +43,8 @@ def _cache_matches(manifest, path, scans, key):
 
 
 def _pure_lo_key(bag, relative_sha256):
-    return dict(schema_version=1, mode="lo", bag=fingerprint(bag), relative_sha256=relative_sha256)
+    return dict(schema_version=2, mode="lo", bag=fingerprint(bag), relative_sha256=relative_sha256,
+                rig_profile=RIG.identity(), reference_sensor=RIG.reference_sensor)
 
 
 def _pure_lo_cache_matches(path, key):
@@ -143,7 +148,8 @@ def _file_fingerprint(path, previous=None):
 def _lio_key(train, holdout, calibration, bias_only, previous_scans=None):
     imu = json.loads(calibration.read_text(encoding="utf-8"))
     canonical = json.dumps(imu, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return dict(version=LIO_CACHE_VERSION, bias_only=bias_only,
+    return dict(version=LIO_CACHE_VERSION, bias_only=bias_only, rig_profile=RIG.identity(),
+                reference_sensor=RIG.reference_sensor,
                 train=_file_fingerprint(train),
                 holdout=_file_fingerprint(holdout) if holdout is not None else None,
                 # The scans can be hundreds of MiB. Reuse their digest only
@@ -303,6 +309,9 @@ def run_base_link_calibration(bag, lidar_extrinsics_yaml, *, output_dir, holdout
         main = candidates["lio_keyframes"]
         timings["total"] = perf_counter() - start
         summary = dict(bag=str(bag), holdout_bag=str(holdout_bag) if holdout_bag else None,
+                       rig_profile=rig_metadata(), reference_sensor=RIG.reference_sensor,
+                       initial_mount_source="factory_tf_static" if RIG.family == "aps1" else "rig_profile_measured_initial",
+                       baseline_label="factory_tf_static" if RIG.family == "aps1" else "rig_profile_measured_initial",
                        lidar_extrinsics_sha256=digest, motion_cache_hits=cache, cache_hits=dict(cache, lio=lio_hit),
                        imu_frame=imu["imu_frame"], imu_calibration=imu, imu_extrinsic=imu["candidate"],
                        method="lio_keyframes",

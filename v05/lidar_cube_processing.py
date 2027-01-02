@@ -849,6 +849,8 @@ def evaluate_metrics(clouds, plane_results, overlap_distance=.03,
     与平面修正会对每一对已选雷达计算。
     ``calibration_target`` 只为旧调用方保留，新的查看器不再使用它。
     """
+    from calib.rig_profile import get_active_profile
+    profile = get_active_profile()
     per_sensor = {
         side: compute_plane_metrics(clouds.get(side, np.empty((0, 3))),
                                     (plane_results or {}).get(side, []))
@@ -859,13 +861,13 @@ def evaluate_metrics(clouds, plane_results, overlap_distance=.03,
             'front-left-right': ('front', 'left', 'right'),
             'front-top': ('front', 'top'),
         }
-        calibration_sides = legacy.get(calibration_target)
+        calibration_sides = legacy.get(calibration_target) if profile.family == 'aps1' else profile.sensors
     if calibration_sides is None:
         raise ValueError('Calibration sides are required.')
     calibration_sides = tuple(dict.fromkeys(calibration_sides))
     if len(calibration_sides) < 2 or 'front' not in calibration_sides:
         raise ValueError('Calibration sides must contain front and at least one other radar.')
-    if any(side not in ('front', 'left', 'right', 'top') for side in calibration_sides):
+    if any(side not in profile.sensors for side in calibration_sides):
         raise ValueError(f'Unsupported calibration side: {calibration_sides}')
     # 所有已选雷达两两配对。组合顺序保持用户勾选列表中的顺序，因而
     # 对三路输入会得到 front-left、front-top、left-top 三组结果。

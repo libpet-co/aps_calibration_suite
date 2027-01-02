@@ -7,10 +7,11 @@ import numpy as np
 from scipy.integrate import cumulative_trapezoid
 
 from .calibrate_base import (estimate_level, evaluate, groups, increments, load_run,
-                            wheel_poses, yaw_of)
+                            wheel_poses, yaw_of, previous_imu_pose)
 from .calibrate_flat_ground import mat_to_pose, pose_to_mat
 from .check_excalibur import solve_external
 from .heading_gain import GAIN, KIT, LAG, ROOT, scaled_windows
+from . import rig_metadata
 
 
 BAGS = ("151234", "152645")
@@ -194,7 +195,7 @@ def compare(train_id, test_id, previous):
     np.testing.assert_allclose(train["mounts"], test["mounts"])
     for key in ("mounts", "wheels", "gyro", "start"):
         np.testing.assert_array_equal(train[key], lio[key])
-    imu = previous["folds"][train_id]["joint"][KIT]["imu_link"]
+    imu = previous_imu_pose(previous, train_id, train)
     np.testing.assert_allclose(lio["kit_imu"], pose_to_mat(imu), atol=1e-10)
 
     level = estimate_level(train["planes"], train["old"])
@@ -238,13 +239,13 @@ def compare(train_id, test_id, previous):
                 dict(start_s=float(times[pairs[i, 0]]), end_s=float(times[pairs[i, 1]]),
                      gates=dict(zip(LIMITS, metrics[i].tolist()))) for i in chosen]
             row["eligible_observability"] = observability(pool_j)
-    return dict(train=train_id, test=test_id, nominal_yaw_rad=nominal_yaw,
+    return dict(train=train_id, test=test_id, nominal_yaw_rad=nominal_yaw, rig_profile=rig_metadata(),
                 validation_coverage=direction_counts(raw), candidates=candidates, scores=results)
 
 
 def main():
     previous = json.loads((ROOT / "calibration_report.json").read_text())
-    report = dict(solver="DualQuaternionQCQPPlanar", forward_gain=1., wheel_offset_s=LAG,
+    report = dict(solver="DualQuaternionQCQPPlanar", forward_gain=1., wheel_offset_s=LAG, rig_profile=rig_metadata(),
                   heading_gains=GAINS, validation="Full pure LO sliding windows, fixed gain=1 raw masks",
                   diagnostics="J of planar translation residual divided by interval duration; "
                               "x/y in m, yaw in rad, s_v dimensionless; yaw at training TF prior. "

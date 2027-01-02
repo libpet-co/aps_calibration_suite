@@ -10,6 +10,7 @@ if __package__ in (None, ""):
         sys.path.append(repo)
 
 from calib._calibration_runtime import bootstrap_runtime_paths, ensure_ros_library_path
+from calib.rig_profile import bootstrap_profile
 
 bootstrap_runtime_paths()
 if __name__ == "__main__":
@@ -18,9 +19,12 @@ if __name__ == "__main__":
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rig-profile", default=argparse.SUPPRESS,
+                        help="aps1 (default), aps2, or measured rig YAML; restart to change rigs")
     parser.add_argument("--bag", type=Path, help="预填 ROS 2 MCAP 录包目录")
     parser.add_argument("--report", type=Path, help="启动时加载 calibration_report.json")
-    return parser.parse_args(argv)
+    # Process startup already consumes the global flag in calib.__init__.
+    return parser.parse_args(bootstrap_profile(argv) if argv is not None else None)
 
 
 def main(argv=None):

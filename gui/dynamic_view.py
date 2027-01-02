@@ -31,7 +31,7 @@ STAGES = {
     "base_link_lio": "生成校正 LIO",
     "base_link_keyframes": "拟合轮速内参与自适应关键帧",
     "base_link_finalize": "保存 base_link 外参",
-    "base_link_skipped": "采用 /tf_static 的 base_link 外参",
+    "base_link_skipped": f"采用 {state.REFERENCE_POSE_LABEL} 的 base_link 外参",
     "four_lidars_static": "静止点面与共地面自检",
     "target_eval": "V05 靶标复验",
 }
@@ -45,9 +45,9 @@ FOUR_HELP = (
     ("18×18 条件数与秩", "三台待标雷达各有 6 个自由度。秩为 18 表示这些方向都有约束。"
      "条件数越大，解越容易受噪声影响。结合收敛状态和迭代次数判断求解是否稳定。"),
     ("零泄漏", "检查静止复验段是否混入动态训练的查询帧、局部地图或插值端点。各包泄漏计数应为 0。"),
-    ("平地共面约束（λ）", "用起止静止段的同步地面，以 top 为参考对齐高度和法向。"
+    ("平地共面约束（λ）", "用起止静止段的同步地面，以当前 rig 的 ground_reference 对齐高度和法向。"
      "λ 是约束权重，默认 0.6。同步数据不足时只用动态数据求解。"),
-    ("相对 /tf_static 六轴修正量", "front 是固定锚点。dx、dy、dz 表示相对原厂的平移变化（mm），"
+    (f"相对 {state.REFERENCE_POSE_LABEL} 六轴修正量", f"front 是固定锚点。dx、dy、dz 表示相对{state.INITIAL_REFERENCE}的平移变化（mm），"
      "droll、dpitch、dyaw 表示角度变化（°）。3D 转角表示合成旋转的大小。"),
     ("起止静止与全部静止", "起止只看开头和结尾，全部还包括中途停车。请在同一范围内对比各套外参，"
      "同时留意匹配点数是否充足。"),
@@ -91,6 +91,9 @@ class DynamicView(ttk.Frame):
         self.enable_mod4_desawtooth = tk.BooleanVar(self, value=True)
         self.enable_flat_ground_constraint = tk.BooleanVar(self, value=True)
 
+        self.rig_status = ttk.Label(self, text=state.rig_status_text(), wraplength=1150)
+        self.rig_status.pack(fill='x', pady=(0, 6))
+
         config = ttk.LabelFrame(self, text="标定输入", padding=8)
         config.pack(fill="x")
         for index, (key, label) in enumerate((
@@ -113,7 +116,7 @@ class DynamicView(ttk.Frame):
         compensation.grid(row=3, column=0, columnspan=6, sticky="w")
         ttk.Checkbutton(compensation, text="Airy 四通道去锯齿（Mod-4）",
                         variable=self.enable_mod4_desawtooth).pack(side="left", padx=6)
-        ttk.Checkbutton(compensation, text="平地共面约束（top 参考）",
+        ttk.Checkbutton(compensation, text=f"平地共面约束（{state.PROFILE.ground_reference} 参考）",
                         variable=self.enable_flat_ground_constraint).pack(side="left", padx=6)
 
         commands = ttk.Frame(self)
@@ -173,7 +176,7 @@ class DynamicView(ttk.Frame):
         base = self._metric_page(base, BASE_HELP)
         self.lidar_summary = tk.StringVar(self)
         ttk.Label(four, textvariable=self.lidar_summary, wraplength=1100).pack(fill="x", pady=(2, 5))
-        self.corrections = self._table(four, "相对 /tf_static 六轴修正量", state.CORRECTION_COLUMNS)
+        self.corrections = self._table(four, f"相对 {state.REFERENCE_POSE_LABEL} 六轴修正量", state.CORRECTION_COLUMNS)
         self.static = self._table(four, "起止与全部静止自检", state.STATIC_COLUMNS, height=6)
         self.pose_source = tk.StringVar(self)
         ttk.Label(base, textvariable=self.pose_source).pack(anchor="w")
@@ -399,7 +402,9 @@ class DynamicView(ttk.Frame):
                                        parent=self, default="no"):
                 return
         elif decision == "WARN":
-            if not messagebox.askyesno("需人工复核", f"{summary or '报告存在警告'}\n已复核并确认导出交付包？",
+            note = ('硬件实测与验证未完成；仅导出候选结果，不能作为上车验收。' if state.candidate_only(report)
+                    else '已复核并确认导出交付包？')
+            if not messagebox.askyesno("需人工复核", f"{summary or '报告存在警告'}\n{note}",
                                        parent=self, default="no"):
                 return
         diagnostic = decision == "FAIL"
@@ -419,10 +424,13 @@ class DynamicView(ttk.Frame):
             self.rviz.sync(report)
         decision = state.delivery_decision(report, rows)
         fg, bg = STATUS_COLORS[decision]
-        label = {"PASS": "建议交付", "WARN": "需人工复核", "FAIL": "不建议交付"}[decision]
+        label = ("仅候选 · 待实测" if decision != 'FAIL' and state.candidate_only(report) else
+                 {"PASS": "建议交付", "WARN": "需人工复核", "FAIL": "不建议交付"}[decision])
         self.badge.configure(text=label, foreground=fg, background=bg)
         self.scope.configure(text="双包盲测" if state.has_holdout(report) else "单包自检")
-        self.export_button.configure(text="导出诊断报告…" if decision == "FAIL" else "导出标定交付包…")
+        self.export_button.configure(text="导出诊断报告…" if decision == "FAIL" else
+                                     "导出候选结果…" if state.candidate_only(report) else "导出标定交付包…")
+        self.rig_status.configure(text=state.rig_status_text(report))
         self.diagnostics.configure(state="normal")
         self.enable_mod4_desawtooth.set(state.build_mod4_info(report)["enabled"])
         self.gates.replace(rows)

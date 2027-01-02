@@ -17,7 +17,7 @@ from mpl_toolkits.mplot3d import proj3d
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
 import numpy as np
 
-from .state import SENSORS, WHEEL_COLUMNS, base_link_conclusions
+from .state import SENSORS, WHEEL_COLUMNS, base_link_conclusions, reference_text
 from .target_3d_panel import TargetDetails
 
 SCOPES = {"self_check": "自检", "holdout": "跨包盲测"}
@@ -182,7 +182,7 @@ class BaseLinkDetails(TargetDetails):
 
         factory = data.get("factory_poses", {}).get(scope) or data["factory_pose"] or {}
         pose = factory if scheme == "tf_static" else data["pose"] or {}
-        self._group("外参（括号为原厂差值）", [
+        self._group(reference_text("外参（括号为原厂差值）"), [
             (f"{key} ({'m' if key in 'xyz' else '°'})", self._pose_value(key, pose, factory))
             for key in ("x", "y", "z", "roll", "pitch", "yaw")])
         self._group("四雷达地面（z / 倾角）", [

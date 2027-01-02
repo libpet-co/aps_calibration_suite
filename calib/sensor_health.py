@@ -85,7 +85,13 @@ def assess_health(tables, bends):
     if any(row["issues"] for row in sensors.values()):
         status = "WARN"
     result = dict(status=status, common_channels=common.shape[1], sensors=sensors)
-    if status == "WARN":
+    if "rear" in AIRY_SENSORS:
+        missing = [s for s, row in sensors.items() if row["valid_channels"] < 48 and row["ground_bend_deg"] is None]
+        result["missing_sensors"] = missing
+        if missing and status == "PASS":
+            result["status"] = status = "WARN"
+            result["hint"] = "Four-Airy health evidence is incomplete: " + ", ".join(missing)
+    if status == "WARN" and "hint" not in result:
         result["hint"] = "疑似固件或通道角度表异常"
     return result
 

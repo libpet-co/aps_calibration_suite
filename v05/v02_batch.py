@@ -23,27 +23,36 @@ from .v03_guidance import face_action, with_action
 from .v02_parameters import ViewerSettings
 from .v02_parameters import PARAMS
 from .v02_scene import Scene, pack_edges, transform_key
+from .rig_templates import load_target_template
+from calib.rig_profile import get_active_profile
 
-SLOTS = tuple(f'{group}_{pose}' for group in ('FLT','FRT') for pose in ('F3d','0.3L','0.3R'))
+PROFILE = get_active_profile()
+GROUP_SIDES = ({'FLT': ('front', 'left', 'top'), 'FRT': ('front', 'right', 'top')}
+               if PROFILE.family == 'aps1' else
+               {'front_left_rear': ('front', 'left', 'rear'),
+                'front_right_rear': ('front', 'right', 'rear')})
+SLOTS = tuple(f'{group}_{pose}' for group in GROUP_SIDES
+              for pose in (('F3d','0.3L','0.3R') if PROFILE.family == 'aps1' else ('A','B','C')))
 ROI_FILE = 'V04_ROI.yaml'
 MACHINE_FILE = 'V04_machine.yaml'
 
 
 def sides_for(slot):
-    return ('front', 'left' if slot.startswith('FLT_') else 'right', 'top')
+    for group, sides in GROUP_SIDES.items():
+        if slot.startswith(group + '_'):
+            return sides
+    raise ValueError(f'摆位 {slot!r} 不属于当前 rig {PROFILE.name}')
 
 
-RADAR_KEYWORD = re.compile(r'front|left|right|top', re.IGNORECASE)
-PLACEMENT = {'F': 'F3d', 'L': '0.3L', 'R': '0.3R'}
+RADAR_KEYWORD = re.compile('|'.join(PROFILE.sensors), re.IGNORECASE)
+PLACEMENT = ({'F': 'F3d', 'L': '0.3L', 'R': '0.3R'} if PROFILE.family == 'aps1' else
+             {'A': 'A', 'B': 'B', 'C': 'C'})
 
 
 def slot_from_name(name):
     radars = {radar.lower() for radar in RADAR_KEYWORD.findall(name)}
-    if radars == {'front', 'left', 'top'}:
-        group = 'FLT'
-    elif radars == {'front', 'right', 'top'}:
-        group = 'FRT'
-    else:
+    group = next((name for name, sides in GROUP_SIDES.items() if radars == set(sides)), None)
+    if group is None:
         return None
 
     # Exclude radar names themselves (e.g. FRONT) and uppercase words like FLT.
@@ -200,8 +209,8 @@ def preview(path,slot,use_map=True):
     except ValueError:pose=base;world=False
     maps=sorted(bag.directory.glob('map[0-9]*/front_map.npy'),reverse=True) if use_map else []
     pts=np.load(maps[0],allow_pickle=False,mmap_mode='r') if maps else thin(np.concatenate(points),.015)
-    with np.load(Path(__file__).with_name('aps_templates.npz')) as template:
-        bound=box(base.inverse().apply(template[slot+'_box']));faces=base.inverse().apply(template[slot+'_faces'].reshape(-1,3)).reshape(3,-1,3)
+    template_box, template_faces = load_target_template(slot)
+    bound=box(base.inverse().apply(template_box));faces=base.inverse().apply(template_faces.reshape(-1,3)).reshape(3,-1,3)
     search=box(pose.apply(corners(bound)))+np.array([.8,.8,.5])[:,None]*[-1,1]
     pts=pose.apply(pts); keep=np.all((pts>=search[:,0]-.3)&(pts<=search[:,1]+.3),axis=1);pts=pts[keep]
     inside=pts[np.all((pts>=search[:,0])&(pts<=search[:,1]),axis=1)]
@@ -228,7 +237,7 @@ def preview(path,slot,use_map=True):
     return Preview(bag.directory,slot,pose,pts,search,bound,manual,note)
 
 
-RADAR_NAMES = {'front': '前', 'left': '左', 'right': '右', 'top': '顶'}
+RADAR_NAMES = {'front': '前', 'left': '左', 'right': '右', 'top': '顶', 'rear': '后'}
 
 
 def initial_selection_rows(stats, pairs):
@@ -519,20 +528,25 @@ def _calibrate(previews,params,parent,progress,cancelled,log,on_result,pool):
             'enabled': bool(os.environ.get('V05_CHANNEL_BIAS_YAML')),
         }
         write_yaml(stage/'batch_config.yaml',dict(
-            params=params, cases=inputs, channel_bias=channel_bias))
+            params=params, cases=inputs, channel_bias=channel_bias, rig_profile=PROFILE.identity()))
         if not solver['accepted'] and not failures:
             failures.append(solver['reason'])
             if on_result:on_result('issue',solver['reason'])
         for name,value in [('identity',identity),('weights',snapshots),('face_votes',face_votes_log)]:
             (stage/(name+'.json')).write_text(json.dumps(value,ensure_ascii=False,allow_nan=False))
         (stage/'validation.json').write_text(json.dumps(dict(
-            version='V05', accepted=solver['accepted'] and not failures,
+            version='V05', accepted=solver['accepted'] and not failures and PROFILE.measurements_ready,
+            candidate_accepted=solver['accepted'] and not failures,
+            delivery_ready=PROFILE.measurements_ready and solver['accepted'] and not failures,
+            rig_profile=dict(PROFILE.identity(), measurements_ready=PROFILE.measurements_ready,
+                             missing_measurements=list(PROFILE.missing_measurements())),
             method='v04_oneface', cross_validation='待同机独立采集验收',
             identity=identity, validation_method='adaptive_ten_seed',
             selection=vote_record, cases=inputs, params=params, solver=solver,
             initial=initial, validation=rows, failures=failures,
             scene_sources=sources, mount_changes=changes, channel_bias=channel_bias),
             ensure_ascii=False, indent=2, allow_nan=False));
-        if solver['accepted'] and not failures:candidate.rename(stage/'suggested_extrinsics.yaml')
+        if solver['accepted'] and not failures:
+            candidate.rename(stage/('suggested_extrinsics.yaml' if PROFILE.measurements_ready else 'candidate_extrinsics.yaml'))
         out=parent/('FLRT_V05_result_report_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f'));stage.rename(out)
     return out,failures

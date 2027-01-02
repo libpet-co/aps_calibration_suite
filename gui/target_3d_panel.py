@@ -18,11 +18,12 @@ from .jobs import BackgroundJob
 from .state import (
     MODES, ROI_FIELDS, SCHEMES, SENSORS, TARGET_COLUMNS, WEAK_FACE_GUIDANCE,
     build_target_rows, display, mod4_status, target_3d_conclusions, target_weak_face_rows,
+    INITIAL_REFERENCE, reference_text,
 )
 from .widgets import STATUS_COLORS
 
 BOX_EDGES = [(i, j) for i, j in combinations(range(8), 2) if (i ^ j) in (1, 2, 4)]
-SCHEME_LABELS = {"calibrated": "动态标定解", "tf_static": "原厂 /tf_static", "suggested": "建议外参"}
+SCHEME_LABELS = {"calibrated": "动态标定解", "tf_static": INITIAL_REFERENCE + " /tf_static", "suggested": "建议外参"}
 MODE_LABELS = {"locked_native_planes": "锁定原生面", "free_reextract": "自由重提面"}
 FIT_LABELS = {
     "vote10+ortho3": "十种子 + ortho3",
@@ -131,7 +132,7 @@ class TargetDetails(ttk.Frame):
                                ("point_to_plane_rms_cm", "相对原厂点面 RMS 变化")):
                 old, new = row.get("factory_" + key), row.get(key)
                 if old is not None and new is not None and isfinite(old) and isfinite(new):
-                    metrics.append((label, f"{old:.2f} → {new:.2f} cm ({new-old:+.2f})"))
+                    metrics.append((reference_text(label), f"{old:.2f} → {new:.2f} cm ({new-old:+.2f})"))
             for key, main, label in (
                     ("unconstrained_rms_cm", "point_to_plane_rms_cm", "独立拟合点面 RMS (cm)"),
                     ("unconstrained_mean_normal_error_deg", "mean_normal_error_deg", "独立拟合平均法向 (°)")):

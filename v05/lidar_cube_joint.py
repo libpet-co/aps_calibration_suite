@@ -17,7 +17,7 @@ from .lidar_cube_processing import (FilterConfig, compute_pair_metrics, extract_
 
 CONFIG = 'Cube_Viewer_config.yaml'
 JOINT_CONFIG = 'joint_fit_config.yaml'
-LABEL = {'front': '前', 'left': '左', 'right': '右', 'top': '顶部'}
+LABEL = {'front': '前', 'left': '左', 'right': '右', 'top': '顶部', 'rear': '后'}
 
 
 def read_json(path):

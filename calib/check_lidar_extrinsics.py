@@ -15,12 +15,14 @@ import yaml
 
 from .align_relative_3d import apply_tf, deskew_points, extract_planar_patches, unpack_timed_pc2
 from .calibrate_flat_ground import FRAMES, TOPICS, fit_ground_plane, pose_to_mat
+from .rig_profile import get_active_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "outputs/lidar_extrinsics"
 BAGS = ("152645", "151234")
-SENSORS = ("top", "front", "left", "right")
+_RIG = get_active_profile()
+SENSORS = (("top", "front", "left", "right") if "top" in _RIG.sensors else tuple(_RIG.sensors))
 KIT = "sensor_kit_base_link"
 CACHE_VERSION = 2
 MIDPOINT_NS = 50_000_000
@@ -75,7 +77,7 @@ def fingerprint(bag):
     for file in [bag / "metadata.yaml", *bag_files(bag)]:
         stat = file.stat()
         sources.append([file.name, stat.st_size, stat.st_mtime_ns])
-    return json.dumps([CACHE_VERSION, str(bag.resolve()), sources])
+    return json.dumps([CACHE_VERSION, str(bag.resolve()), sources, _RIG.fingerprint])
 
 
 def save_cache(path, **fields):
@@ -158,6 +160,14 @@ def registration(reference, current, initial):
 
 def native_ground(points, sensor):
     """Fit a ground plane in scanner coordinates using a coarse hardware height band."""
+    if _RIG.family == "aps2" or _RIG.ground_plane is not None:
+        mount = _RIG.initial_mounts.get(sensor)
+        if mount is None or _RIG.ground_plane is None:
+            raise ValueError(f"{sensor}: Profile ground fitting requires a measured initial mount "
+                             "and kit ground_plane in the rig profile; do not substitute APS1 heights")
+        matrix = pose_to_mat(mount) if isinstance(mount, dict) else np.asarray(mount, dtype=float)
+        return native_ground_from_mount(points, matrix, _RIG.ground_plane,
+                                        range_m=_RIG.ground_range_m[sensor], band_m=_RIG.ground_band_m[sensor])
     top = sensor == "top"
     axes = [0, 1, 2] if top else [1, 2, 0]
     height = {"top": -1.83, "front": -0.75, "left": -0.32, "right": -0.34}[sensor]
@@ -172,6 +182,48 @@ def native_ground(points, sensor):
     coeff[axes] = [-ax, -ay, 1]
     coeff[3] = -z
     return coeff / np.linalg.norm(coeff[:3])
+
+
+def native_ground_from_mount(points, kit_from_sensor, ground_plane, *,
+                             range_m=(0.55, 3.5), band_m=0.23):
+    """Fit ground using a measured mount/ground prior, without scanner-axis assumptions.
+
+    ``ground_plane`` is n.x+d=0 in sensor-kit coordinates. The fitting frame is
+    centered horizontally at the scanner and leveled to that prior; its nominal
+    ground is z=0. Return the measured plane in native scanner coordinates.
+    """
+    mount = np.asarray(kit_from_sensor, dtype=float)
+    plane = np.asarray(ground_plane, dtype=float)
+    if (mount.shape != (4, 4) or not np.isfinite(mount).all()
+            or not np.allclose(mount[3], [0, 0, 0, 1])
+            or not np.allclose(mount[:3, :3].T @ mount[:3, :3], np.eye(3), atol=1e-6)
+            or not np.isclose(np.linalg.det(mount[:3, :3]), 1., atol=1e-6)
+            or plane.shape != (4,) or not np.isfinite(plane).all()
+            or np.linalg.norm(plane[:3]) < 1e-12):
+        raise ValueError("A finite rigid mount and measured kit ground plane are required")
+    if (len(range_m) != 2 or not np.isfinite(range_m).all()
+            or not 0 <= range_m[0] < range_m[1] or not np.isfinite(band_m) or band_m <= 0):
+        raise ValueError("Ground range and prior height band must be finite and increasing")
+    plane = plane / np.linalg.norm(plane[:3])
+    if plane[2] < 0:
+        plane = -plane
+    normal = plane[:3]
+    axis = np.eye(3)[0 if abs(normal[0]) < .9 else 1]
+    horizontal = axis - np.dot(axis, normal) * normal
+    horizontal /= np.linalg.norm(horizontal)
+    basis = np.stack((horizontal, np.cross(normal, horizontal), normal))
+    level_from_sensor = np.eye(4)
+    level_from_sensor[:3, :3] = basis @ mount[:3, :3]
+    level_from_sensor[2, 3] = np.dot(normal, mount[:3, 3]) + plane[3]
+    leveled = apply_tf(np.asarray(points, dtype=float), level_from_sensor)
+    fitted = fit_ground_plane(leveled, *range_m, -band_m, band_m)
+    if fitted is None:
+        return None
+    z, ax, ay, median_cm, count = fitted
+    if count < 300 or median_cm > 0.9 or np.hypot(ax, ay) > 0.15:
+        return None
+    native = np.array([-ax, -ay, 1., -z]) @ level_from_sensor
+    return native / np.linalg.norm(native[:3])
 
 
 def check_skipped_scans(bag, sensor, counts, total, *, min_valid=0):
@@ -194,7 +246,7 @@ def lidar_odometry(bag, sensor, cache, key):
     from sensor_msgs.msg import PointCloud2
 
     topic = next(name for name, scanner in TOPICS.items() if scanner == sensor)
-    max_range = 22 if sensor == "top" else 18
+    max_range = _RIG.max_range_m[sensor]
     times, poses, quality, flags, ground_times, planes = [], [], [], [], [], []
     local = []
     pose = np.eye(4)
@@ -459,8 +511,8 @@ def ground_metrics(tracks, mounts, *, match_ns=GROUND_MATCH_NS):
     heights = [value["height_cm"]["p50"] for value in per_sensor.values()]
     common = dict(count=0, height_span_rms_cm=None, max_normal_angle_rms_deg=None)
     if all(len(obs[0]) for obs in observations.values()):
-        top_times = observations["top"][0]
-        indices = {s: nearest_indices(obs[0], top_times) for s, obs in observations.items()}
+        reference_times = observations[_RIG.ground_reference][0]
+        indices = {s: nearest_indices(obs[0], reference_times) for s, obs in observations.items()}
         stamps = np.column_stack([observations[s][0][idx] for s, idx in indices.items()])
         use = np.ptp(stamps, axis=1) <= match_ns
         if use.any():
@@ -478,6 +530,15 @@ def static_mounts(bag, cache, key):
     saved = load_cache(cache, key)
     if saved is not None:
         return saved
+    if _RIG.family == "aps2":
+        # Raw-only APS2 recordings need no temporary TF publisher. These are
+        # explicit measured/CAD seeds, not calibrated or factory TF claims.
+        missing = [s for s in SENSORS if _RIG.initial_mounts.get(s) is None]
+        if missing:
+            raise ValueError("APS2 initial mounts require measured/CAD poses for: " + ", ".join(missing))
+        mounts = {s: pose_to_mat(_RIG.initial_mounts[s]) for s in SENSORS}
+        save_cache(cache, key=key, **mounts)
+        return mounts
     from rclpy.serialization import deserialize_message
     from tf2_msgs.msg import TFMessage
 
@@ -501,7 +562,8 @@ def static_mounts(bag, cache, key):
 
 
 def evaluate(tracks, extrinsics):
-    top = tracks["top"]["times_ns"]
+    reference = _RIG.reference_sensor
+    top = tracks[reference]["times_ns"]
     first = max(track["times_ns"][0] for track in tracks.values())
     last = min(track["times_ns"][-1] for track in tracks.values())
     starts = top[(top >= first) & (top + WINDOW_NS <= last)]
@@ -510,10 +572,12 @@ def evaluate(tracks, extrinsics):
     windows = {sensor: lidar_windows(track, starts) for sensor, track in tracks.items()}
     suggested = extrinsics["suggested"]
     report = dict(quality={sensor: track_metrics(track) for sensor, track in tracks.items()},
-                  top_grid_windows=len(starts), pairs={}, diagnostics={}, phase_ms={}, ground={})
+                  reference_grid_windows=len(starts), pairs={}, diagnostics={}, phase_ms={}, ground={})
+    if _RIG.family == "aps1":
+        report["top_grid_windows"] = len(starts)
     report["scan_period_ms"] = {
         sensor: percentiles(np.diff(track["times_ns"]) * 1e-6) for sensor, track in tracks.items()}
-    for sensor in SENSORS[1:]:
+    for sensor in (s for s in SENSORS if s != reference):
         times = tracks[sensor]["times_ns"]
         common = top[(top >= times[0]) & (top <= times[-1])]
         phase = (times[nearest_indices(times, common)] - common) * 1e-6
@@ -540,8 +604,11 @@ def evaluate(tracks, extrinsics):
             ka, kb = conjugate(ma, mounts[a]), conjugate(mb, mounts[b])
             scores[label] = {group: motion_metrics(ka[mask], kb[mask]) for group, mask in groups.items()}
         report["pairs"][name] = dict(windows=counts, extrinsics=scores)
-        if a == "top":
+        if a == reference:
             report["diagnostics"][b] = diagnose(conjugate(ma, suggested[a]), mb, suggested[b])
+        elif b == reference:
+            report["diagnostics"][a] = diagnose(conjugate(mb, suggested[b]), ma, suggested[a])
+    report["reference_sensor"] = reference
     report["ground"] = {label: ground_metrics(tracks, mounts) for label, mounts in extrinsics.items()}
     return report
 
@@ -576,7 +643,8 @@ def main():
     suggested = {s: pose_to_mat(yaml_data[FRAMES[s]]) for s in SENSORS}
     report = dict(
         frame=KIT, suggested_source="data/suggested_extrinsics.yaml", tf_static_source="/tf_static",
-        midpoint_offset_ms=50, window_s=1.0, grid="top scan midpoints, common coverage of four LiDARs",
+        midpoint_offset_ms=50, window_s=1.0,
+        grid=f"{_RIG.reference_sensor} scan midpoints, common coverage of four LiDARs",
         motion_gate=dict(each_sensor_min_translation_m_s=MIN_SPEED, each_sensor_min_angle_deg_s=TURN_DEG_S),
         turn_grouping="mean kit yaw rate of the pair under suggested mounts, fixed across both sets",
         turn_threshold_deg_s=TURN_DEG_S,
@@ -587,7 +655,8 @@ def main():
         cache_quality_columns=["filtered_points", "planar_points", "correspondences", "median_residual_m",
                                "information_condition", "iterations", "converged"],
         cache_flag_bits=FAILURES,
-        diagnostics_definition="suggested mount rotation left-multiplied in kit axes and mount XY added in kit; top fixed",
+        diagnostics_definition="suggested mount rotation left-multiplied in kit axes and mount XY added in kit; "
+                               f"{_RIG.reference_sensor} fixed",
         diagnostics_condition="condition of robust 5x5 Gauss-Newton information, radians and meters (1 m lever arm)",
         ground_definition="native planes from a fixed coarse hardware height band and qualified scan poses",
         ground_max_time_span_ms=GROUND_MATCH_NS * 1e-6,

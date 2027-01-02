@@ -5,7 +5,7 @@ from dataclasses import replace
 from .lidar_cube_processing import count_raw_inliers, voxel_downsample
 from .v03_regions import shared_anchor
 
-RADAR = {'front':'前', 'left':'左', 'right':'右', 'top':'顶'}
+RADAR = {'front':'前', 'left':'左', 'right':'右', 'top':'顶', 'rear':'后'}
 ACTION = '推荐动作'
 
 

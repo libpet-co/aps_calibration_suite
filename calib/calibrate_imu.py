@@ -12,6 +12,8 @@ from scipy.spatial.transform import Rotation, RotationSpline
 from . import DEFAULT_IMU_FRAME
 from .calibrate_base import load_run
 from .calibrate_flat_ground import mat_to_pose
+from . import rig_metadata
+from .rig_profile import get_active_profile
 
 # Local XYZ Euler angles, horizontal lever, time, gyro/accel biases, gravity tilt.
 NAMES = "rx ry rz x y lag bgx bgy bgz bax bay baz gx gy".split()
@@ -107,6 +109,8 @@ def calibrate(train, test=None, frozen=()):
             raise ValueError(f"Two bags must have matching IMU frame_id: {imu_frame!r} != {test_frame!r}")
         if str(a["bag"]) == str(b["bag"]) or not np.allclose(a["imu_prior"], b["imu_prior"]):
             raise ValueError("Two distinct bags with matching priors required")
+    if "imu_prior" not in a or np.asarray(a["imu_prior"]).shape != (4, 4) or not np.isfinite(a["imu_prior"]).all():
+        raise ValueError("IMU calibration requires a recorded device or explicitly supplied IMU-to-LiDAR prior")
     prior = a["imu_prior"]
     ref, check = reference(a), reference(b) if b is not None else None
     mask = np.ones(len(ref[0]), dtype=bool)
@@ -121,6 +125,7 @@ def calibrate(train, test=None, frozen=()):
     if "rz" in frozen and np.array_equal(prior[:3, :3], np.eye(3)):
         candidate["yaw"] = 0.
     report = dict(train=str(a["bag"]), holdout=str(b["bag"]) if b is not None else None, prior=mat_to_pose(prior),
+                  rig_profile=rig_metadata(), reference_sensor=get_active_profile().reference_sensor,
                   imu_frame=imu_frame, fixed_z_m=float(prior[2, 3]), frozen=list(frozen), raw=raw.tolist(),
                   sensitivity=widths,
                   names=NAMES, raw_svd=info, scales=SCALES.tolist(), svd=diag,

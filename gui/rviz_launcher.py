@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from scripts.rviz.rig_view import profile_rviz_config
 
 RVIZ = Path(__file__).resolve().parents[1] / "scripts/rviz"
 
@@ -139,7 +140,8 @@ class RvizLauncher:
                 if not rviz:
                     raise FileNotFoundError("未找到 rviz2，请安装 ROS 2 Humble RViz")
                 if not self._stop.is_set():
-                    self._supervise(args, [rviz, "-d", str(RVIZ / "aps_offline_ab.rviz")], env)
+                    with profile_rviz_config(RVIZ / 'aps_offline_ab.rviz') as config:
+                        self._supervise(args, [rviz, "-d", str(config)], env)
         except Exception as exc:
             self.events.put(dict(event="error", message=str(exc)))
 

@@ -28,6 +28,19 @@ fi
 INPUT_SRC="$1"
 NEW_YAML="$2"
 shift 2
+PROFILE_ARGS=()
+EXTRA_ARGS=("$@")
+for ((i=0; i<${#EXTRA_ARGS[@]}; i++)); do
+  if [[ "${EXTRA_ARGS[i]}" == "--rig-profile" ]]; then
+    if (( i + 1 >= ${#EXTRA_ARGS[@]} )); then
+      echo "--rig-profile requires aps1/aps2 or an absolute YAML path" >&2
+      exit 2
+    fi
+    PROFILE_ARGS=(--rig-profile "${EXTRA_ARGS[i+1]}")
+  elif [[ "${EXTRA_ARGS[i]}" == --rig-profile=* ]]; then
+    PROFILE_ARGS=(--rig-profile "${EXTRA_ARGS[i]#*=}")
+  fi
+done
 
 source /opt/ros/humble/setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -35,16 +48,20 @@ export ROS_LOCALHOST_ONLY=0
 export CYCLONEDDS_URI="file://${SCRIPT_DIR}/cyclonedds_local.xml"
 
 RVIZ_PID=""
+VIEW_CONFIG=""
 cleanup() {
   trap - EXIT INT TERM
   if [[ -n "$RVIZ_PID" ]]; then
     kill "$RVIZ_PID" 2>/dev/null || true
     wait "$RVIZ_PID" 2>/dev/null || true
   fi
+  if [[ -n "$VIEW_CONFIG" ]]; then rm -f -- "$VIEW_CONFIG"; fi
 }
 trap cleanup EXIT INT TERM
 
-rviz2 -d "${SCRIPT_DIR}/aps_offline_ab.rviz" >/dev/null 2>&1 &
+VIEW_CONFIG="$(mktemp --suffix=.rviz)"
+python3 "${SCRIPT_DIR}/rig_view.py" --config "${SCRIPT_DIR}/aps_offline_ab.rviz" --output "$VIEW_CONFIG" "${PROFILE_ARGS[@]}"
+rviz2 -d "$VIEW_CONFIG" >/dev/null 2>&1 &
 RVIZ_PID=$!
 
 if [[ -f "$INPUT_SRC" && "$INPUT_SRC" == *.npz ]]; then

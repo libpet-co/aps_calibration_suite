@@ -13,6 +13,25 @@ import time
 import numpy as np
 from scipy.spatial.transform import Rotation
 import yaml
+from pathlib import Path
+_script_path = Path(__file__).resolve()
+ROOT = _script_path.parents[2] if len(_script_path.parents) > 2 else None
+if ROOT is not None and (ROOT / 'calib/rig_profile.py').is_file() and str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from calib.rig_profile import get_active_profile
+    from scripts.rviz.rig_view import body_bounds, sensor_frame
+    PROFILE = get_active_profile()
+except ModuleNotFoundError:
+    # The legacy APS1 remote script streams this file alone over stdin.
+    # APS2 requires the profile-capable package; never rename its rear as top.
+    import os
+    selector = argparse.ArgumentParser(add_help=False)
+    selector.add_argument('--rig-profile')
+    selected, _ = selector.parse_known_args(sys.argv[1:])
+    if (selected.rig_profile or os.environ.get('APS_CALIBRATION_PROFILE', 'aps1')) != 'aps1':
+        raise RuntimeError('APS2 RViz requires the calibration suite and its rig profile on this host')
+    PROFILE = None
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -23,8 +42,9 @@ from visualization_msgs.msg import Marker, MarkerArray
 from tf2_ros import Buffer, TransformListener
 
 
-TARGET_ROLES = ("front", "left", "top", "right")
-RAW_TOPICS = {s: f"/sensing/lidar/{s}/pointcloud_raw_ex" for s in TARGET_ROLES}
+TARGET_ROLES = tuple(PROFILE.sensors) if PROFILE else ("front", "left", "top", "right")
+RAW_TOPICS = ({s: topic for topic, s in PROFILE.topics.items()} if PROFILE else
+              {s: f"/sensing/lidar/{s}/pointcloud_raw_ex" for s in TARGET_ROLES})
 VOXEL_SIZE_M = 0.03
 RIGHT_RADIUS_M = 0.40
 
@@ -138,6 +158,11 @@ def pick_lidar_frames(frame_names: list[str]) -> dict[str, str]:
     """Match front/left/top/right LiDAR frames from TF frame list."""
     selected: dict[str, str] = {}
     for role in TARGET_ROLES:
+        if PROFILE is not None and PROFILE.family != 'aps1':
+            expected = PROFILE.frames[role]
+            if expected in frame_names:
+                selected[role] = expected
+            continue
         candidates = []
         for name in frame_names:
             low = name.lower()
@@ -213,13 +238,19 @@ class VehicleBBoxPublisher(Node):
         )
 
     def _on_raw_cloud(self, role: str, msg: PointCloud2) -> None:
+        if PROFILE is not None and PROFILE.family != 'aps1':
+            try:
+                sensor_frame(role, msg.header.frame_id)
+            except ValueError as error:
+                self.get_logger().error(str(error))
+                return
         now = time.monotonic()
         if now < self._next_publish.get(role, 0.0):
             return
         self._next_publish[role] = now + self._period
         xyz = unpack_raw_xyz(msg)
         src_frame = msg.header.frame_id.lstrip("/") or (
-            "rslidar" if role == "top" else f"rslidar_airy_{role}"
+            PROFILE.frames[role] if PROFILE else "rslidar" if role == "top" else f"rslidar_airy_{role}"
         )
 
         # 1. Publish voxel-filtered raw cloud for all 4 LiDARs (in sensor frame)
@@ -279,6 +310,9 @@ class VehicleBBoxPublisher(Node):
         min_x, max_x = min(xs), max(xs)
         min_y, max_y = min(ys), max(ys)
         min_z, max_z = min(zs), max(zs)
+        measured = body_bounds() if PROFILE is not None else None
+        if measured is not None:
+            (min_x, min_y, min_z), (max_x, max_y, max_z) = measured
 
         lx = max(max_x - min_x, 0.05)
         ly = max(max_y - min_y, 0.05)
@@ -389,7 +423,9 @@ class VehicleBBoxPublisher(Node):
         label.color.g = 0.98
         label.color.b = 1.0
         label.color.a = 0.95
-        label.text = f"APS BBox: {lx:.2f} x {ly:.2f} x {lz:.2f} m"
+        label.text = (f"Sensor footprint (not vehicle dimensions): {lx:.2f} x {ly:.2f} x {lz:.2f} m"
+                      if PROFILE and PROFILE.family != 'aps1' and measured is None else
+                      f"APS BBox: {lx:.2f} x {ly:.2f} x {lz:.2f} m")
         arr.markers.append(label)
 
         self.pub.publish(arr)
@@ -403,6 +439,7 @@ class VehicleBBoxPublisher(Node):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--rig-profile', choices=('aps1',), help='Standalone stdin compatibility supports APS1 only')
     parser.add_argument("--best-effort", action="store_true", help="Publish PointCloud2 with BEST_EFFORT QoS.")
     parser.add_argument("--max-hz", type=float, default=5.0, help="Maximum publish rate per LiDAR (default: 5 Hz).")
     args = parser.parse_args(rclpy.utilities.remove_ros_args()[1:])

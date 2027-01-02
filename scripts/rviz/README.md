@@ -1,5 +1,7 @@
 <h1 align="center">RViz2 实车验收与离线 A/B 对比</h1>
 
+> **APS2 请用 profile-aware 离线入口。** 本页原有远程服务/DDS 操作属于 APS1，`remote_rviz.sh` 拒绝 APS2。rear 图层、真实 frame 和未知车体不裁切的用法见 [APS2 指南](../../docs/APS2_FOUR_AIRY.md)。
+
 <p align="center"><a href="../../README.md">项目首页</a> &nbsp; · &nbsp; <a href="../../docs/SCRIPTS.md">脚本手册</a> &nbsp; · &nbsp; <a href="../../docs/METRICS_AND_GATES.md">质量门禁</a> &nbsp; · &nbsp; <strong>RViz2 验收</strong> &nbsp; · &nbsp; <a href="../../CHANGELOG.md">更新日志</a></p>
 
 ![RViz2 实车 Wi-Fi 单播与离线回环两条验收路径](../../docs/assets/rviz_workflow.svg)
@@ -176,3 +178,6 @@ NEW=outputs/aps003_delivery/aps003_calibrated_tf_static.yaml
 | 动态播放跳转不便 | 在终端用 `j` 和 `l` 替代方向键，用 `,` 和 `.` 定格细看 |
 
 [远程脚本](remote_rviz.sh) · [离线脚本](offline_ab_rviz.sh) · [车端节点](vehicle_bbox_publisher.py) · [实车预设](aps_calib_check.rviz) · [离线预设](aps_offline_ab.rviz) · [完整参数](../../docs/SCRIPTS.md#offline)
+# APS2 profile 支持
+
+原有示例保持 APS1。APS2 使用离线入口并显式传入 `--rig-profile aps2` 或当前车实测 YAML：`./scripts/rviz/offline_ab_rviz.sh BAG NEW_YAML --rig-profile /absolute/path/aps2-measured.yaml`。GUI RViz 同样继承当前 profile；rear 有独立图层和真实 frame，不重命名为 top。未知车体几何只显示传感器 footprint，跳过猜测车身裁切。`remote_rviz.sh` 的 APS1 服务/DDS 改写流程拒绝 APS2，避免重启当前车服务。完整测量、raw-only 输入和候选限制见 [APS2 指南](../../docs/APS2_FOUR_AIRY.md)。

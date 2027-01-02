@@ -12,8 +12,9 @@ from v05.v05_channel_bias import _extract_roi_planes, _field_dtype, _read_xyz_ch
 from ._calibration_runtime import check_cancel, writable_output
 from .calibrate_flat_ground import TOPICS
 from .calibrate_four_lidars_joint import DEFAULT_ARTIFACTS_NAME, fingerprint, write_json
+from .rig_profile import get_active_profile
 
-AIRY_SENSORS = ("front", "left", "right")
+AIRY_SENSORS = tuple(get_active_profile().airy_sensors)
 AIRY_TOPICS = {topic: sensor for topic, sensor in TOPICS.items() if sensor in AIRY_SENSORS}
 
 SCHEMA_VERSION = 1
@@ -41,8 +42,8 @@ def apply_mod4_bias(xyz, channels, bias_4_m):
     if channels is None:
         return points.copy()
     bias = np.asarray(bias_4_m, dtype=np.float64)
-    if bias.shape != (4,):
-        raise ValueError("bias_4_m must have shape (4,)")
+    if bias.shape != (4,) or not np.isfinite(bias).all():
+        raise ValueError("bias_4_m must contain four finite values")
     if not np.any(bias):
         return points.copy()
     ch = np.asarray(channels, dtype=np.int64)
@@ -335,7 +336,10 @@ def bias_meters_by_sensor(mod4_info: dict | None, *, enabled: bool = True) -> di
         info = sensors.get(sensor, {})
         if info.get("applied"):
             vals = info.get("applied_mod4_mm") or info.get("mod4_mm") or [0.0, 0.0, 0.0, 0.0]
-            out[sensor] = np.asarray(vals, dtype=np.float64) * 1e-3
+            values = np.asarray(vals, dtype=np.float64)
+            if values.shape != (4,) or not np.isfinite(values).all():
+                raise ValueError(f"{sensor}: Mod-4 correction must contain four finite values")
+            out[sensor] = values * 1e-3
         else:
             out[sensor] = np.zeros(4, dtype=np.float64)
     return out

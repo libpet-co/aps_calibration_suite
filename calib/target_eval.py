@@ -24,8 +24,8 @@ from v05.v05_advanced_filter import extract_fine_face_points, refine_ortho_trihe
 
 from ._calibration_runtime import check_cancel, checkpoint, output_lock, writable_output
 from .align_relative_3d import apply_tf
-from .calibrate_flat_ground import FRAMES, TOPICS
-from .calibrate_four_lidars_joint import DEFAULT_ARTIFACTS_NAME, PAIRS, SENSORS, write_json
+from .calibrate_four_lidars_joint import DEFAULT_ARTIFACTS_NAME, write_json
+from .rig_profile import get_active_profile
 from .channel_bias import (
     AIRY_SENSORS,
     apply_mod4_bias,
@@ -37,9 +37,11 @@ from .channel_bias import (
 from .check_lidar_extrinsics import KIT, MIDPOINT_NS, bag_files, bag_messages, inverse, transform
 
 
-HEIGHT_BAND_M = (1.0, 2.0)
+PROFILE = get_active_profile()
+HEIGHT_BAND_M = PROFILE.target_height_range_m
 WEAK_FACE_MIN_INLIERS = 100
-ROI_OVERRIDES_FILENAME = "roi_overrides.json"
+ROI_OVERRIDES_FILENAME = ("roi_overrides.json" if PROFILE.family == 'aps1' else
+                          f"roi_overrides.{PROFILE.fingerprint}.json")
 ROI_KEYS = tuple(f"{axis}_{edge}" for axis in "xyz" for edge in ("min", "max"))
 EMPTY = np.empty((0, 3))
 STATUSES = ("SKIPPED", "PASS", "WARN", "FAIL")
@@ -49,6 +51,25 @@ CONNECT_M = .18
 ROI_PADDING_M = .10
 MCAP_TIME_PAD_NS = 1_000_000_000
 FILTER = v05.FilterConfig()
+SENSORS = tuple(PROFILE.sensors)
+PAIRS = tuple(PROFILE.pairs)
+FRAMES = dict(PROFILE.frames)
+TOPICS = dict(PROFILE.topics)
+
+
+def measured_vehicle_xy_bounds():
+    """Project measured base-frame body limits into kit axes; never borrow APS1 dimensions."""
+    geometry, pose = PROFILE.vehicle_geometry, PROFILE.base_to_kit
+    if not PROFILE.measurements_ready or pose is None or any(v is None for v in geometry.values()):
+        return None
+    xmin, xmax = -geometry['rear_overhang'], geometry['wheel_base'] + geometry['front_overhang']
+    ymin = -geometry['wheel_tread'] / 2 - geometry['right_overhang']
+    ymax = geometry['wheel_tread'] / 2 + geometry['left_overhang']
+    corners = np.array([[x, y, z] for x in (xmin, xmax) for y in (ymin, ymax)
+                        for z in (0., geometry['vehicle_height'])])
+    rotation = Rotation.from_euler('xyz', [pose[k] for k in ('roll', 'pitch', 'yaw')])
+    kit = rotation.inv().apply(corners - np.array([pose[k] for k in 'xyz']))
+    return np.column_stack((kit[:, :2].min(axis=0), kit[:, :2].max(axis=0)))
 
 
 def _finite_cloud(points):
@@ -80,9 +101,24 @@ def load_roi_overrides(directory) -> dict[str, dict[str, float]]:
     """Read the manual ROI bounds keyed by segment ID."""
     path = Path(directory) / ROI_OVERRIDES_FILENAME
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(document, dict):
+            raise ValueError('ROI overrides must be an object')
+        if 'rig_profile' in document:
+            if document['rig_profile'] != PROFILE.identity() or document.get('schema_version') != 2:
+                raise ValueError('ROI overrides rig 不匹配；请在当前 profile 下重新选择 ROI。')
+            return document['overrides']
+        if PROFILE.family != 'aps1':
+            raise ValueError('APS2 ROI overrides 必须绑定当前 rig；不能自动采用旧 APS1/未绑定 ROI。')
+        return document
     except FileNotFoundError:
         return {}
+
+
+def _write_roi_overrides(path, overrides):
+    document = (overrides if PROFILE.family == 'aps1' else
+                dict(schema_version=2, rig_profile=PROFILE.identity(), overrides=overrides))
+    write_json(path, document)
 
 
 def save_roi_override(directory, segment_id, roi_override) -> Path:
@@ -94,7 +130,7 @@ def save_roi_override(directory, segment_id, roi_override) -> Path:
     with output_lock(directory):
         overrides = load_roi_overrides(directory)
         overrides[str(segment_id)] = dict(zip(ROI_KEYS, bounds.ravel().tolist()))
-        write_json(path, overrides)
+        _write_roi_overrides(path, overrides)
     return path
 
 
@@ -111,7 +147,7 @@ def clear_roi_override(directory, segment_id) -> bool:
         if key not in overrides:
             return False
         del overrides[key]
-        write_json(path, overrides)
+        _write_roi_overrides(path, overrides)
     return True
 
 
@@ -267,7 +303,7 @@ def _cluster_roi(clouds, ground, band, cancel_check):
 
 def locate_target_roi(clouds_kit, ground_plane=None, *, roi_override=None, height_band_m=HEIGHT_BAND_M,
                       fallback_height_band_m=(.4, 2.5), allow_height_fallback=True, range_m=(1., 7.),
-                      vehicle_xy_bounds=((-1.25, 1.25), (-.8, .8)), cancel_check=None):
+                      vehicle_xy_bounds=None, cancel_check=None):
     """Locate a trihedral ROI or return None if neither search band yields a target.
 
     Ground uses n·x+d=0 with the normal oriented upward. Supply the plane when
@@ -277,6 +313,16 @@ def locate_target_roi(clouds_kit, ground_plane=None, *, roi_override=None, heigh
     check_cancel(cancel_check)
     if roi_override is not None:
         return _roi(_roi_bounds(roi_override), source="manual")
+    if height_band_m is None:
+        raise ValueError('当前 rig 未提供靶标离地搜索高度；请设置实测 target_height_range_m 或人工 ROI。')
+    if PROFILE.family != 'aps1':
+        allow_height_fallback = False  # APS1's broader fallback band is not APS2 measurement evidence.
+
+    if vehicle_xy_bounds is None:
+        vehicle_xy_bounds = (((-1.25, 1.25), (-.8, .8)) if PROFILE.family == 'aps1'
+                             else measured_vehicle_xy_bounds())
+        if vehicle_xy_bounds is None:
+            raise ValueError("APS2 自动靶标 ROI 需要已测车体 geometry 与 base→kit；请先提供本段人工 ROI，不能沿用 APS1 车身裁切。")
 
     near, far = _bounds(range_m, (2,))
     band = _bounds(height_band_m, (2,))
@@ -431,18 +477,34 @@ def observation_pairs(segment):
 
 
 def target_coverage(segments):
-    expected = {f"{a}-{b}" for a, b in PAIRS}
+    expected = {"-".join(sorted((a, b))) for a, b in PAIRS}
     covered = set()
     passed = total = 0
     for segment in segments:
         for name, pair in observation_pairs(segment).items():
             total += 1
             passed += pair.get("status", pair.get("quality")) == "PASS"
-            if pair.get("matched_planes", 3) == 3:
+            if pair.get("matched_planes", 3 if PROFILE.family == 'aps1' else None) == 3:
                 covered.add("-".join(sorted(name.split("-"))))
     return dict(passed_observations=passed, total_observations=total,
                 unique_pairs=len(expected & covered), possible_pairs=len(expected),
                 covered_pairs=sorted(expected & covered), missing_pairs=sorted(expected - covered))
+
+
+def target_report_status(segments, observed_status):
+    """Missing APS2 overlap evidence is pending; preserve actual bad-quality outcomes."""
+    if PROFILE.family == 'aps1':
+        return observed_status
+    pair_statuses = [pair.get('status', pair.get('quality'))
+                     for segment in segments for pair in observation_pairs(segment).values()]
+    normalized = ['WARN' if status == 'WARNING' else status for status in pair_statuses]
+    known = [status for status in normalized if status in STATUSES]
+    worst = _status([observed_status, *known])
+    if worst in ('WARN', 'FAIL'):
+        return worst
+    if target_coverage(segments)['missing_pairs'] or len(known) != len(normalized):
+        return 'PENDING'
+    return worst
 
 
 def _pair_metrics(first, second, reference=None):
@@ -511,7 +573,7 @@ def _mode_metrics(clouds, planes, fit_stats, cancel_check, reference_pairs=None)
 def _scene_metadata(clouds, planes, roi, mounts):
     faces = {s: [hull(plane) for plane in planes[s]] for s in clouds}
     corners = {s: v05.trihedral_corner(planes[s]) for s in clouds}
-    return dict(frame=KIT, frames=FRAMES, bounds=_roi_bounds(roi).tolist() if roi else None,
+    return dict(frame=KIT, frames=FRAMES, rig_profile=PROFILE.identity(), bounds=_roi_bounds(roi).tolist() if roi else None,
                 mounts={s: dict(translation=mounts[s][:3, 3].tolist(),
                                 quaternion_xyzw=Rotation.from_matrix(mounts[s][:3, :3]).as_quat().tolist())
                         for s in clouds}, faces=faces,
@@ -672,9 +734,12 @@ def evaluate_segment_target(clouds_native, extrinsics, *, segment_id=None, outpu
     kit = None
     if roi_override is None:
         kit = {s: apply_tf(points, extrinsics[reference][s]) for s, points in native.items()}
-    roi = locate_target_roi(kit or {}, ground_plane, roi_override=roi_override, height_band_m=height_band_m,
-                            fallback_height_band_m=fallback_height_band_m,
-                            allow_height_fallback=allow_height_fallback, cancel_check=cancel_check)
+    missing_geometry = (PROFILE.family != 'aps1' and roi_override is None
+                        and (measured_vehicle_xy_bounds() is None or height_band_m is None))
+    roi = None if missing_geometry else locate_target_roi(
+        kit or {}, ground_plane, roi_override=roi_override, height_band_m=height_band_m,
+        fallback_height_band_m=fallback_height_band_m,
+        allow_height_fallback=allow_height_fallback, cancel_check=cancel_check)
     if roi_override_store is not None and roi_override is not None:
         roi["override_store"] = roi_override_store
     result = dict(segment_id=segment_id, roi=roi, reference_extrinsics=reference,
@@ -687,7 +752,9 @@ def evaluate_segment_target(clouds_native, extrinsics, *, segment_id=None, outpu
             include_views=output_dir is not None, reference_kit=kit)
     result.update(candidates=candidates, status=candidates.get(reference, {}).get("status", "SKIPPED"))
     if result["status"] == "SKIPPED":
-        result["reason"] = "no_valid_lidar_pairs" if roi else "target_roi_not_found"
+        result["reason"] = ("measured_geometry_or_manual_roi_required" if missing_geometry else
+                            "no_valid_lidar_pairs" if roi else "target_roi_not_found")
+    result['rig_profile'] = PROFILE.identity()
     if output_dir is not None:
         check_cancel(cancel_check)
         directory = writable_output(output_dir)
@@ -749,6 +816,8 @@ def reload_and_reevaluate_scene(scene_dir, *, roi_override=None, extrinsics_key=
     override_store = None
     with np.load(Path(scene_dir) / "clouds.npz", allow_pickle=False) as arrays:
         meta = json.loads(str(arrays["metadata"]))
+        if meta.get('rig_profile') != PROFILE.identity() and (meta.get('rig_profile') is not None or PROFILE.family != 'aps1'):
+            raise ValueError('靶标场景不属于当前 rig；不能将 APS1 场景作为 APS2 初始化或验收。')
         result = meta["result"]
         segment_id = result["segment_id"]
         measured_roi = result["roi"]
@@ -827,6 +896,15 @@ def reload_and_reevaluate_scene(scene_dir, *, roi_override=None, extrinsics_key=
 
 
 def _read_factory_mounts(bag, cancel_check):
+    if PROFILE.family != 'aps1':
+        check_cancel(cancel_check)
+        mounts = {}
+        for sensor, pose in PROFILE.initial_mounts.items():
+            if pose is None:
+                raise ValueError(f'APS2 {sensor} 缺少实测 initial_mounts；不能借用 APS1 或缺失的 bag TF。')
+            mounts[sensor] = transform(Rotation.from_euler('xyz', [pose[k] for k in ('roll', 'pitch', 'yaw')]).as_matrix(),
+                                       np.array([pose[k] for k in 'xyz']))
+        return mounts
     from rclpy.serialization import deserialize_message
     from tf2_msgs.msg import TFMessage
 
@@ -1000,10 +1078,15 @@ def evaluate_targets(bag, *, segments_path, lidar_extrinsics_yaml, output_dir, s
         status = _status(counts) if stops else "skipped"
         if status == "PASS" and counts["SKIPPED"]:
             status = "WARN"
+        if stops:
+            status = target_report_status(rows, status)
         report = dict(status=status, segments=rows, summary=dict(segment_count=len(stops),
                       status_counts={key: counts[key] for key in STATUSES}, **target_coverage(rows)),
                       mod4_desawtooth=_mod4_metadata(mod4_info, enable_mod4_desawtooth),
                       artifacts=artifacts, timings=timings)
+        if PROFILE.family != 'aps1' and report['summary']['missing_pairs']:
+            report['reason'] = 'configured_target_pairs_uncovered'
+            report['summary']['issues'] = ['Missing configured target pairs: ' + ', '.join(report['summary']['missing_pairs'])]
         if not stops:
             report["reason"] = "no_target_static_segments"
         notify(.98, "Publishing target evaluation report")

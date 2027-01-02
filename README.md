@@ -16,6 +16,14 @@
 
 **APS Calibration Suite** 为 APS 无人车提供「一包两标 + 四停复验」。用一个三面体靶标，录制一段 **60–120 秒的 8 字路线**，在起点、两次过靶和终点各停稳一次。动态段联合标定四雷达、IMU、`base_link` 和轮速内参，四段静止数据用于地面检查、传感器体检和靶标复验。
 
+**APS2（四颗 Airy：front / left / right / rear）请先阅读 [APS2 操作与测量输入](docs/APS2_FOUR_AIRY.md)，并显式传入 `--rig-profile aps2` 或实测 profile YAML。** 未指定时仍是 APS1；本文原有 top 雷达、旧六摆位、图片/视频和历史命令均属于 APS1。APS2 不把 rear 当 top，不使用 APS1 `aps_templates.npz` 或车体尺寸，缺失实测输入只允许候选输出。
+
+```bash
+python scripts/check_rig_profile.py --rig-profile aps2
+# 随库 APS2 模板应列出缺失测量并退出 2；填完真实测量后使用自己的绝对路径 YAML。
+python scripts/launch_gui.py --rig-profile /absolute/path/aps2-measured.yaml --bag /absolute/path/aps2-bag
+```
+
 <a id="record"></a>
 
 ### 现场采集包指令（先 `source /opt/ros/humble/setup.bash`）

@@ -24,6 +24,16 @@ fi
 
 CAR_IP="$1"
 MODE="${2:-normal}"
+for arg in "$@"; do
+  if [[ "$arg" == "--rig-profile" || "$arg" == --rig-profile=* ]]; then
+    echo "remote_rviz.sh is the legacy APS1 service workflow. For APS2 use offline_ab_rviz.sh --rig-profile aps2; this script will not alter APS2 DDS or restart its services." >&2
+    exit 2
+  fi
+done
+if [[ "${APS_CALIBRATION_PROFILE:-aps1}" != "aps1" ]]; then
+  echo "remote_rviz.sh is restricted to the legacy APS1 workflow; APS2 requires the profile-aware offline viewer." >&2
+  exit 2
+fi
 
 SSH_OPTS=(
   -i "$SSH_KEY"

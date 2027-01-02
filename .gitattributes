@@ -1,0 +1,2 @@
+# Shell entry points are also run directly from Windows checkouts under WSL.
+*.sh text eol=lf

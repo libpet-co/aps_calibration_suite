@@ -19,8 +19,10 @@ from .v02_scene import SceneReport
 from .v02_scene_panel import ScenePanel
 from .v02_batch import (MACHINE_FILE, PARAMS, ROI_FILE, SLOTS, calibrate, corners, discover,
                        preview, valid_bounds, write_yaml)
+from calib.rig_profile import get_active_profile
 
-POSES = {'F3d':'正前 3 m','0.3L':'左偏 0.3 m','0.3R':'右偏 0.3 m'}
+POSES = ({'F3d':'正前 3 m','0.3L':'左偏 0.3 m','0.3R':'右偏 0.3 m'}
+         if get_active_profile().family == 'aps1' else {'A':'实测摆位 A','B':'实测摆位 B','C':'实测摆位 C'})
 FIELDS = (
     ('analysis_voxel', '降采样体素 m'),
     ('filter_radius', '滤波邻域半径 m'), ('filter_min_neighbors', '邻域最少点数'),
@@ -43,6 +45,8 @@ class BatchViewer:
     def __init__(self, root, *, parallel=False):
         self.parallel = parallel
         self.root=root;root.title('LiDAR Cube Viewer V05 · 逐面加权＋角点标定');root.geometry('1160x800')
+        profile = get_active_profile()
+        root.title(f'LiDAR Cube Viewer V05 · {profile.name} · ' + ('已测输入' if profile.measurements_ready else '仅候选 / 硬件待实测'))
         self.roi_window = None
         self.parent=None;self.models={};self.notes={};self.output=None;self.busy=False
         self.events=Queue();self.stop=Event();self.axes={};self.cancelled=False
@@ -153,7 +157,7 @@ class BatchViewer:
                     reason = self.notes[k].replace('；', '\n')
                     ax.text(.5,.53,reason,transform=ax.transAxes,ha='center',va='center',
                             fontsize=9,color='#a12727',wrap=True)
-            group,pose=k.split('_');ax.set_title(group+'  /  '+pose+'   '+('!' if (not p or p.manual) else 'OK'),loc='left',fontsize=11)
+            group,pose=k.rsplit('_',1);ax.set_title(group+'  /  '+pose+'   '+('!' if (not p or p.manual) else 'OK'),loc='left',fontsize=11)
         self.canvas.draw_idle()
 
     def toggle_params(self):

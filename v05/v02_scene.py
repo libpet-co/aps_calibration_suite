@@ -17,6 +17,9 @@ from .v02_parameters import PARAMS
 from .lidar_cube_joint import aggregate, evaluate_request
 from .v02_parameters import ViewerSettings
 from .v04_front_metrics import summarize
+from calib.rig_profile import get_active_profile
+
+PROFILE = get_active_profile()
 
 
 EXTERNAL_EVALUATION_VERSION = 'V05_EXTERNAL_EVAL_V2'
@@ -74,7 +77,7 @@ class Scene:
     @classmethod
     def capture(cls, clouds, planes):
         fields = clouds.provenance
-        return cls(clouds.clouds, dict(frame=clouds.frame, frames=fields['sensor_frames'],
+        return cls(clouds.clouds, dict(frame=clouds.frame, frames=fields['sensor_frames'], rig_profile=PROFILE.identity(),
                    bounds=clouds.request.bounds.tolist(), mounts=fields['front_from_sensor'],
                    faces={s: [hull(p) for p in group] for s, group in planes.items()}))
 
@@ -96,6 +99,9 @@ class Scene:
     def read(cls, path):
         with np.load(path, allow_pickle=False) as data:
             meta = json.loads(str(data['metadata']))
+            rig = meta.get('rig_profile')
+            if rig != PROFILE.identity() and (rig is not None or PROFILE.family != 'aps1'):
+                raise ValueError('Scene rig 不匹配；APS1 缓存不能用于 APS2 验收。')
             return cls({s: data[s] for s in meta['frames']}, meta)
 
 
@@ -142,9 +148,18 @@ class SceneReport:
         from .v02_batch import SLOTS, sides_for, valid_bounds
         self.path = Path(directory).resolve()
         self.data = json.loads((self.path/'validation.json').read_text())
-        self.final = self.path/'suggested_extrinsics.yaml'
+        rig = self.data.get('rig_profile')
+        if (rig is None and PROFILE.family != 'aps1') or (rig is not None and any(rig.get(k) != v for k,v in PROFILE.identity().items())):
+            raise ValueError('V05 结果 rig 与当前 profile 不匹配。')
+        self.candidate_only = (not self.data.get('delivery_ready', PROFILE.measurements_ready)
+                               if PROFILE.family == 'aps1' else
+                               not (PROFILE.measurements_ready and self.data.get('delivery_ready') is True))
+        self.final = self.path/('candidate_extrinsics.yaml' if self.candidate_only else 'suggested_extrinsics.yaml')
         cases = self.data['cases']
-        if (not self.final.is_file() or self.data.get('accepted') is False or self.data['failures'] or [c['slot'] for c in cases] != list(SLOTS)
+        accepted = (self.data.get('candidate_accepted') if self.candidate_only else
+                    self.data.get('accepted', True if PROFILE.family == 'aps1' else False))
+        accepted_invalid = accepted is False if PROFILE.family == 'aps1' else accepted is not True
+        if (not self.final.is_file() or accepted_invalid or self.data['failures'] or [c['slot'] for c in cases] != list(SLOTS)
                 or len(self.data['validation']) != 6):
             raise ValueError('请选择已成功导出四雷达外参的六包结果目录')
         self.cases = {}

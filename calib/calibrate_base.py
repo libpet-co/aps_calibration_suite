@@ -10,6 +10,47 @@ from scipy.spatial.transform import Rotation
 
 from .align_relative_3d import integrate_motion
 from .calibrate_flat_ground import SENSORS, estimate_level, ground_report, mat_to_pose
+from .rig_profile import get_active_profile
+from . import rig_metadata
+
+RIG = get_active_profile()
+
+
+def validate_run_profile(run):
+    """Reject cross-rig caches; only legacy APS1 may read pre-profile cache files."""
+    if "rig_identity_json" in run:
+        identity = json.loads(str(run["rig_identity_json"]))
+        if identity != RIG.identity():
+            raise ValueError("Motion cache rig identity differs from the selected rig")
+    elif RIG.family != "aps1":
+        raise ValueError("APS2 cannot use a legacy motion cache without rig identity")
+    if RIG.family != "aps1":
+        feedback = json.loads(str(run.get("velocity_feedback_json", "{}")))
+        if (feedback.get("source") != "recorded_feedback" or feedback.get("topic") != RIG.velocity_topic or
+                feedback.get("message_type") != "autoware_vehicle_msgs/msg/VelocityReport" or
+                feedback.get("samples", 0) < 10 or not 0 < feedback.get("max_gap_s", 0) <= 0.3):
+            raise ValueError("APS2 dynamic cache has no valid recorded VelocityReport provenance")
+    sensors = tuple(str(value) for value in run.get("sensors", SENSORS))
+    reference = str(run.get("reference_sensor", "top" if RIG.family == "aps1" else ""))
+    if sensors != tuple(SENSORS) or reference != RIG.reference_sensor:
+        raise ValueError("Motion cache sensor ordering/reference does not match the selected rig")
+    mounts = np.asarray(run["mounts"])
+    if mounts.shape != (len(sensors), 4, 4) or not np.isfinite(mounts).all():
+        raise ValueError("Motion cache has invalid measured LiDAR mounts")
+    return sensors, reference
+
+
+def previous_imu_pose(previous, fold, run):
+    """Resolve the real IMU parent chain in prior reports; never assume imu_link/KIT."""
+    from .extract_motion import resolve_tf
+    from .calibrate_flat_ground import pose_to_mat
+    identity = previous.get("rig_profile", {})
+    if RIG.family != "aps1" and any(identity.get(key) != value for key, value in RIG.identity().items()):
+        raise ValueError("Previous report rig identity differs from current profile")
+    transforms = previous["folds"][fold]["joint"]
+    edges = {(parent, child): pose_to_mat(pose) for parent, frames in transforms.items()
+             for child, pose in frames.items()}
+    return mat_to_pose(resolve_tf(edges, "sensor_kit_base_link", str(run.get("imu_frame", RIG.imu_frame))))
 
 
 def rms(values):
@@ -35,9 +76,10 @@ def increments(track, steps):
 def load_run(path):
     with np.load(path, allow_pickle=False) as data:
         run = dict(data)
-    run["planes"] = {s: run[s][:, 1:] if len(run[s]) else [] for s in SENSORS}
-    # Registration produced poses of the top LiDAR, not the kit.
-    run["poses"] = run["track"][:, 1:].reshape(-1, 4, 4) @ np.linalg.inv(run["mounts"][SENSORS.index("top")])
+    sensors, reference = validate_run_profile(run)
+    run["planes"] = {s: run[s][:, 1:] if len(run[s]) else [] for s in sensors}
+    # Registration poses belong to the selected reference scanner, not the kit.
+    run["poses"] = run["track"][:, 1:].reshape(-1, 4, 4) @ np.linalg.inv(run["mounts"][sensors.index(reference)])
     return run
 
 
@@ -184,12 +226,18 @@ def solve(train_path, holdout_path, out):
                    speed_scale=scale, fixed_scale_pose=mat_to_pose(fixed),
                    old=mat_to_pose(old), ground_only=mat_to_pose(level),
                    candidate=mat_to_pose(candidate), directional_fits=checks,
-                   wheel_frame="base_link = D", kit_to_top=mat_to_pose(train["mounts"][SENSORS.index("top")]))
+                   wheel_frame="base_link = D", rig_profile=rig_metadata(),
+                   reference_sensor=RIG.reference_sensor,
+                   kit_to_reference=mat_to_pose(train["mounts"][SENSORS.index(RIG.reference_sensor)]))
+    if RIG.reference_sensor == "top":
+        results["kit_to_top"] = results["kit_to_reference"]
     for name, run, win in [("train_scores", train, train_win), ("holdout_scores", holdout, valid_win)]:
-        results[name] = dict(top_poses=len(run["track"]),
+        results[name] = dict(reference_poses=len(run["track"]),
                              median_icp_mm=float(np.median(run["quality"][:, 1])*1000),
                              old=evaluate(run, win, old), fixed_scale=evaluate(run, win, fixed),
                              candidate=evaluate(run, win, candidate))
+        if RIG.reference_sensor == "top":
+            results[name]["top_poses"] = len(run["track"])
     warnings = []
     for name, scores in results["holdout_scores"]["candidate"]["motion"].items():
         before = results["holdout_scores"]["old"]["motion"][name]
@@ -206,7 +254,9 @@ def solve(train_path, holdout_path, out):
                 warnings.append(f"{sensor}: {field} 上升")
     results["warnings"] = warnings
     results["kit_mounts"] = {s: mat_to_pose(m) for s, m in zip(SENSORS, train["mounts"])}
-    results["top_in_base"] = mat_to_pose(candidate @ train["mounts"][SENSORS.index("top")])
+    results["reference_in_base"] = mat_to_pose(candidate @ train["mounts"][SENSORS.index(RIG.reference_sensor)])
+    if RIG.reference_sensor == "top":
+        results["top_in_base"] = results["reference_in_base"]
     out.mkdir(parents=True, exist_ok=True)
     (out / "report.json").write_text(json.dumps(results, indent=2, allow_nan=False, ensure_ascii=False)+"\n")
     params = {"base_link": {"sensor_kit_base_link": mat_to_pose(candidate)}}

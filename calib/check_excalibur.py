@@ -9,6 +9,7 @@ from scipy.spatial.transform import Rotation
 from .calibrate_base import (estimate_level, evaluate, increments, load_run,
                             timing, wheel_poses, windows)
 from .calibrate_flat_ground import mat_to_pose, pose_to_mat
+from . import rig_metadata
 
 
 def solve_external(a, b, level):
@@ -93,7 +94,7 @@ def compare(folder, a, b, previous):
         x, info = solve_external(increments(d, step)[ok], increments(k, step)[ok], level)
         record("excalibur_"+str(step), x, n=int(ok.sum()), dt_s=float(np.median(dt[ok])),
                **info)
-    return dict(train=a, test=b, wheel_offset_s=lag, results=results)
+    return dict(train=a, test=b, wheel_offset_s=lag, results=results, rig_profile=rig_metadata())
 
 
 if __name__ == "__main__":
@@ -101,7 +102,7 @@ if __name__ == "__main__":
     ap.add_argument("--folder", type=Path, default=Path("outputs/dual"))
     args = ap.parse_args()
     prev = json.loads((args.folder/"calibration_report.json").read_text())
-    report = dict(solver="uulm-mrm/excalibur DualQuaternionQCQPPlanar",
+    report = dict(solver="uulm-mrm/excalibur DualQuaternionQCQPPlanar", rig_profile=rig_metadata(),
                   synthetic=check_direction(), folds={})
     print("train method x_m y_m yaw_rad translation_cm lateral_mps")
     for a, b in [("151234", "152645"), ("152645", "151234")]:

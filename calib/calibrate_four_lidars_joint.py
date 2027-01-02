@@ -33,17 +33,19 @@ from .check_lidar_extrinsics import (
     interpolate_poses, inverse, lidar_odometry, load_cache, nearest_indices, percentiles, save_cache,
     static_mounts, track_metrics, transform,
 )
+from .rig_profile import get_active_profile
 
 
-SENSORS = ("front", "left", "right", "top")
-VARIABLES = SENSORS[1:]
+_RIG = get_active_profile()
+SENSORS = tuple(_RIG.sensors)
+VARIABLES = tuple(sensor for sensor in SENSORS if sensor != _RIG.anchor)
 BLOCKS = {sensor: slice(i * 6, (i + 1) * 6) for i, sensor in enumerate(VARIABLES)}
 DEFAULT_FLAT_GROUND_WEIGHT = 0.6
 FLAT_GROUND_NORMAL_SCALE_M = 2.0
 FLAT_GROUND_MIN_SYNCED_GROUPS = 3
 FLAT_GROUND_MAX_TRACE_RATIO = 0.15
-PAIRS = tuple(combinations(SENSORS, 2))
-DIRECTIONS = tuple(permutations(SENSORS, 2))
+PAIRS = tuple(_RIG.pairs)
+DIRECTIONS = tuple(d for d in permutations(SENSORS, 2) if d in _RIG.directions)
 OUTPUT = OUT / "joint_loop"
 DEFAULT_ARTIFACTS_NAME = "lidar_calib_artifacts"
 TRACK_FILES = (*SENSORS, "tf_static")
@@ -62,7 +64,7 @@ DEFAULT_WORKERS = 8
 PATCH_BATCH_SIZE = 4
 PATCH_CACHE_VERSION = 1  # Bump when the deskew/extraction kernel or cache layout changes.
 PATCH_MIN_RANGE_M = 0.25
-PATCH_MAX_RANGE_M = {s: 22 if s == "top" else 18 for s in SENSORS}
+PATCH_MAX_RANGE_M = dict(_RIG.max_range_m)
 DAMPING = 1e-5
 ROTATION_CAP_RAD = 0.03
 TRANSLATION_CAP_M = 0.06
@@ -382,8 +384,25 @@ def equations_worker(connection, frames, directions):
                 return
 
 
+def validate_direction_graph(frames):
+    """Require every configured edge; do not silently drop weak/missing sensors."""
+    missing = set(DIRECTIONS) - set(frames)
+    unexpected = set(frames) - set(DIRECTIONS)
+    if missing or unexpected:
+        raise ValueError(f"Configured LiDAR directions mismatch: missing={sorted(missing)}, "
+                         f"unexpected={sorted(unexpected)}")
+    reached = {_RIG.anchor}
+    for _ in SENSORS:
+        reached.update(b for a, b in DIRECTIONS if a in reached)
+    if reached != set(SENSORS):
+        raise ValueError("Configured LiDAR graph does not connect every sensor to the anchor")
+    if any((b, a) not in DIRECTIONS for a, b in DIRECTIONS):
+        raise ValueError("Each configured LiDAR edge requires both directions")
+
+
 @contextmanager
 def equation_solver(frames, workers):
+    validate_direction_graph(frames)
     if workers < 1:
         raise ValueError("workers must be positive")
     if workers == 1 or "fork" not in multiprocessing.get_all_start_methods():
@@ -480,8 +499,8 @@ def extract_flat_ground_constraints(tracks, groups, *, match_ns=GROUND_MATCH_NS,
             observations[sensor] = times[selected][valid], planes[valid] / norms[valid, None]
         if any(not len(times) for times, _ in observations.values()):
             continue
-        top_times = observations["top"][0]
-        indices = {s: nearest_indices(times, top_times) for s, (times, _) in observations.items()}
+        reference_times = observations[_RIG.ground_reference][0]
+        indices = {s: nearest_indices(times, reference_times) for s, (times, _) in observations.items()}
         stamps = np.column_stack([observations[s][0][indices[s]] for s in SENSORS])
         synced = np.ptp(stamps, axis=1) <= match_ns
         if np.count_nonzero(synced) >= min_groups:
@@ -508,17 +527,18 @@ def _flat_ground_plane_terms(mount, planes, normal_scale_m):
 
 
 def flat_ground_equations(mounts, intervals, weight, *, normal_scale_m=FLAT_GROUND_NORMAL_SCALE_M):
-    """Accumulate top-relative ground equations with equal weight per interval."""
+    """Accumulate profile-reference ground equations with equal interval weight."""
     matrix = np.zeros((18, 18))
     gradient = np.zeros(18)
     for rows in intervals:
         terms = {s: _flat_ground_plane_terms(mounts[s], rows[:, i], normal_scale_m)
                  for i, s in enumerate(SENSORS)}
         row_weight = weight / (len(intervals) * len(rows))
-        for sensor in ("front", "left", "right"):
-            residual = (terms[sensor][0] - terms["top"][0]).ravel()
+        reference = _RIG.ground_reference
+        for sensor in (s for s in SENSORS if s != reference):
+            residual = (terms[sensor][0] - terms[reference][0]).ravel()
             jacobian = np.zeros((len(rows), 4, 18))
-            for name, sign in (("top", -1), (sensor, 1)):
+            for name, sign in ((reference, -1), (sensor, 1)):
                 if name in BLOCKS:
                     jacobian[:, :, BLOCKS[name]] = sign * terms[name][1]
             jacobian = jacobian.reshape(-1, 18)
@@ -587,6 +607,10 @@ def _refine(frames, initial, *, workers=1, inner_steps=INNER_STEPS, artifacts=No
             for step in range(steps):
                 matrix, gradient, details = combine_equations(
                     assemble(mounts, scale, mode, "history" if artifacts else False))
+                # A soft ground prior must not make an unobservable APS2 dynamic
+                # graph appear measured. Keep the same 18-DoF rank tolerance.
+                if _RIG.family == "aps2" and information_metrics(matrix)["rank"] != 18:
+                    raise ValueError("APS2 dynamic LiDAR information matrix is rank deficient")
                 if applied:
                     ground_matrix, ground_gradient, _ = _bounded_flat_ground_equations(
                         mounts, intervals, flat_ground_weight, matrix)
@@ -611,18 +635,24 @@ def _refine(frames, initial, *, workers=1, inner_steps=INNER_STEPS, artifacts=No
                 break
         matrix, _, details = combine_equations(
             assemble(mounts, SCALES_M[-1], "query", "residuals" if artifacts else True))
+    dynamic_matrix = matrix.copy()
     if applied:
         ground_matrix, _, final_trace_scale = _bounded_flat_ground_equations(
             mounts, intervals, flat_ground_weight, matrix)
         matrix += ground_matrix
+    # APS2 acceptance reports the data-only graph information. A soft ground
+    # regularizer cannot hide poor dynamic conditioning in the quality gate.
+    information_matrix = dynamic_matrix if _RIG.family == "aps2" else matrix
     if artifacts:
-        write_optimization(artifacts, seed, matrix, history, converged, details)
+        write_optimization(artifacts, seed, information_matrix, history, converged, details)
         details = {label: summary for label, (summary, _, _) in details.items()}
     return mounts, dict(iterations=iteration, updates=updates, kd_tree_passes=iteration + 1,
                         converged=converged,
-                        information=information_metrics(matrix),
+                         information=information_metrics(information_matrix),
+                         dynamic_information=information_metrics(dynamic_matrix),
+                         regularized_information=information_metrics(matrix),
                         flat_ground_constraint=dict(
-                            enabled=enabled, applied=applied, reference="top", requested_weight=flat_ground_weight,
+                            enabled=enabled, applied=applied, reference=_RIG.ground_reference, requested_weight=flat_ground_weight,
                             normal_scale_m=FLAT_GROUND_NORMAL_SCALE_M, max_trace_ratio=FLAT_GROUND_MAX_TRACE_RATIO,
                             final_trace_scale=final_trace_scale, interval_count=len(intervals),
                             synced_group_counts=[len(rows) for rows in intervals]),
@@ -663,7 +693,7 @@ def direction_name(a, b):
 
 def static_groups(tracks, velocities):
     """Identify synchronized scans in sustained four-sensor stationary intervals."""
-    times = tracks["top"]["times_ns"]
+    times = tracks[_RIG.reference_sensor]["times_ns"]
     indices = {s: nearest_indices(tracks[s]["times_ns"], times) for s in SENSORS}
     stamps = np.column_stack([tracks[s]["times_ns"][indices[s]] for s in SENSORS])
     use = np.ptp(stamps, axis=1) <= GROUND_MATCH_NS
@@ -693,7 +723,7 @@ def pick_queries(tracks, flags, velocities):
         ids = np.array([i for i in velocities[b] if flags[b][i] == 0 and first <= times[i] <= last],
                        dtype=int)
         for a in SENSORS:
-            if a == b or not len(ids):
+            if (a, b) not in DIRECTIONS or not len(ids):
                 continue
             ref = tracks[a]
             ref_times = ref["times_ns"]
@@ -881,7 +911,7 @@ def _build_local_maps(bag, tracks, velocities, clouds, flags, queries, workers,
                     pose = ref["poses"][index]
                     world[index] = apply_tf(points, pose), normals @ pose[:3, :3].T
             for b in SENSORS:
-                if a == b:
+                if (a, b) not in DIRECTIONS:
                     continue
                 query_times = tracks[b]["times_ns"][queries[b]]
                 poses, _, _ = interpolate_poses(times, ref["poses"], query_times)
@@ -1062,10 +1092,11 @@ def _score_static(tracks, frames, groups, candidates, *, workers, ground_match_n
             track = tracks[s]
             selected = np.isin(track["ground_times_ns"], track["times_ns"][indices])
             subset[s] = dict(ground_times_ns=track["ground_times_ns"][selected], planes=track["planes"][selected])
-        times = tracks["top"]["times_ns"]
-        ground.append(dict(scans_per_sensor=len(group["top"]),
-                           first_offset_s=float((times[group["top"][0]] - times[0]) * 1e-9),
-                           last_offset_s=float((times[group["top"][-1]] - times[0]) * 1e-9),
+        reference = _RIG.reference_sensor
+        times = tracks[reference]["times_ns"]
+        ground.append(dict(scans_per_sensor=len(group[reference]),
+                           first_offset_s=float((times[group[reference][0]] - times[0]) * 1e-9),
+                           last_offset_s=float((times[group[reference][-1]] - times[0]) * 1e-9),
                            metrics={label: ground_metrics(subset, poses, match_ns=ground_match_ns)
                                     for label, poses in candidates.items()}))
     return dict(point_to_plane=score_clouds(frames, candidates, workers=workers),
@@ -1083,8 +1114,8 @@ def compare_mounts(first, second):
 
 
 def anchor(mounts, front):
-    adjustment = front @ inverse(mounts["front"])
-    return {**{s: adjustment @ mounts[s] for s in VARIABLES}, "front": front.copy()}
+    adjustment = front @ inverse(mounts[_RIG.anchor])
+    return {**{s: adjustment @ mounts[s] for s in VARIABLES}, _RIG.anchor: front.copy()}
 
 
 @contextmanager
@@ -1207,6 +1238,10 @@ def parse_args(argv=None):
         parser.error("specify one or two distinct --bag directories")
     args.output_dir = args.output_dir.resolve()
     args.skip_v05 = args.skip_v05 or (len(bags) == 1 and not args.v05)
+    if _RIG.family == "aps2":
+        if args.v05:
+            parser.error("The legacy APS003 V05 reference report is APS1-only; use the profile-aware pipeline target evaluation")
+        args.skip_v05 = True
     return args
 
 
@@ -1237,7 +1272,7 @@ def fit_bag(name, store, args, suggested, fit_suggested, timings, trained, paths
     timings["load_tracks"] = perf_counter() - start
     frames, sampling, static_frames, groups = prepare(
         store, tracks, workers=args.workers, rebuild_patches=args.rebuild_patches, timings=timings)
-    reference = anchor(suggested, original["front"]) if suggested is not None else None
+    reference = anchor(suggested, original[_RIG.anchor]) if suggested is not None else None
     seeds = {"tf": original}
     if fit_suggested and reference is not None:
         seeds["sug"] = reference
@@ -1249,7 +1284,8 @@ def fit_bag(name, store, args, suggested, fit_suggested, timings, trained, paths
         trained[label], fits[kind] = refine(frames, seed, workers=args.workers, artifacts=store, seed=kind)
         timings["refine"][kind] = perf_counter() - phase_start
         fits[kind]["correction_from_tf_static"] = {s: corrections(trained[label][s], original[s]) for s in VARIABLES}
-        description = f"Offline fit on {name} from {kind}, front fixed to factory TF."
+        initial_source = "rig_profile_measured_initial" if _RIG.family == "aps2" else "bag_tf_static"
+        description = f"Offline candidate on {name} from {kind}; {_RIG.anchor} fixed to {initial_source}."
         path = args.output_dir / f"{label}.yaml"
         write_mounts(path, trained[label], description)
         paths[label] = path
@@ -1331,11 +1367,15 @@ def run_calibration(args, stores, started_at, start):
     first_fit = trained[f"joint_from_tf_{first}"]
     suggested_fit = trained.get(f"joint_from_sug_{first}")
     report = dict(
-        frame=KIT, anchor="front at each bag's original /tf_static", bags=report_bags,
+        frame=KIT, anchor="front at each bag's original /tf_static" if _RIG.family == "aps1" else _RIG.anchor,
+        anchor_sensor=_RIG.anchor, rig_profile=_RIG.identity(),
+        initial_mount_source="rig_profile_measured_initial" if _RIG.family == "aps2" else "bag_tf_static",
+        matching_pairs=[list(p) for p in PAIRS], bags=report_bags,
+        measurements_ready=_RIG.measurements_ready, calibration_accepted=False,
         direction_convention="a<-b maps source b to target a; both patches are moved to kit for residuals.",
         information_definition="Sum over directions of J.T @ diag(w^2) @ J / match_count. "
                                "J columns are rotation [rx, ry, rz] in rad then translation [x, y, z] "
-                               "in m for left, right and top. Left increments act about the kit origin.",
+                               f"in m for {', '.join(VARIABLES)}. Left increments act about the kit origin.",
         differences_definition="Absolute kit and pair-reference axis differences. "
                                "XYZ Euler angles of R_first @ R_second.T, and direct t_first - t_second.",
         validation_definition="Dynamic cloud scoring uses moving query scans and shared source patches "

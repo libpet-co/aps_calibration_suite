@@ -1,0 +1,38 @@
+# APS2 input template. All physical values are intentionally unmeasured.
+# Units: metres and radians. ground_plane is [nx,ny,nz,d] in sensor_kit_base_link.
+# Choose --rig-profile /absolute/path/to/this.yaml before imports/worker startup.
+schema_version: 1
+extends: aps2
+name: aps2
+measurement_status: pending_measurements
+measurement_evidence: null
+anchor: front
+reference_sensor: front
+ground_reference: front
+# Candidate adjacent overlap graph. Validate actual overlap and observability.
+pairs: [[front, left], [front, right], [left, rear], [right, rear]]
+pair_status: candidate_requires_observed_overlap
+imu_topic: /sensors/imu/data
+imu_frame: rslidar_airy_front_imu
+velocity_topic: /vehicle/status/velocity_status
+initial_mounts:
+  front: null
+  left: null
+  right: null
+  rear: null
+ground_plane: null
+base_to_kit: null
+# Read this front Airy's DIFOP factory IMU transform; verify direction/axes/units.
+imu_to_lidar: null
+vehicle_geometry:
+  wheel_radius: null
+  wheel_width: null
+  wheel_base: null
+  wheel_tread: null
+  front_overhang: null
+  rear_overhang: null
+  left_overhang: null
+  right_overhang: null
+  vehicle_height: null
+# Set a measured target search band, or use explicitly selected target ROIs.
+target_height_range_m: null

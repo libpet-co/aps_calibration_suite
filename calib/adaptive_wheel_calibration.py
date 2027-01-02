@@ -11,10 +11,11 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from .calibrate_base import (body_velocity, estimate_level, groups, load_run,
-                            residuals, rms, timing, wheel_poses, yaw_of)
+                            residuals, rms, timing, wheel_poses, yaw_of, previous_imu_pose)
 from .calibrate_flat_ground import mat_to_pose, pose_to_mat
 from .check_excalibur import solve_external
 from .heading_gain import KIT, LAG, ROOT
+from . import rig_metadata
 from .keyframe_selection import (ACCEL_SPAN_S, BIAS_SPAN_S, BUDGET, LIMITS, MAX_S,
                                 MIN_S, RIDGE, TARGET_S, direction_counts,
                                 greedy_select, information_blocks, observability,
@@ -223,14 +224,14 @@ def train_fold(train_id, previous, lio_dir=ROOT):
         raise ValueError("Unexpected cached training bag")
     for key in ("mounts", "wheels", "gyro", "start"):
         np.testing.assert_array_equal(lo[key], lio[key])
-    imu = previous["folds"][train_id]["joint"][KIT]["imu_link"]
+    imu = previous_imu_pose(previous, train_id, lo)
     np.testing.assert_allclose(lio["kit_imu"], pose_to_mat(imu), atol=1e-10)
     level = estimate_level(lo["planes"], lo["old"])
     sync = timing(lo, level)
     if sync["boundary"]:
         raise ValueError("Training time alignment hit the search limit")
     lag = sync["wheel_offset_s"]
-    return dict(train=train_id, level=mat_to_pose(level), timing=sync,
+    return dict(train=train_id, level=mat_to_pose(level), timing=sync, rig_profile=rig_metadata(),
                 modes={name: fit_mode(run, level, lag)
                        for name, run in (("lo", lo), ("lio", lio))})
 
@@ -313,6 +314,7 @@ def main(argv=None):
         validate_fold(fold, test_id)
         folds[train_id] = fold
     report = dict(
+        rig_profile=rig_metadata(),
         primary_train=PRIMARY,
         candidate_method="sliding/joint (chosen before holdout scoring)",
         holdout="Pure LO; fixed raw masks and interval indices at +30 ms as in heading_gain; "
